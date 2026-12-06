@@ -229,7 +229,6 @@ dependencies = [
 name = "nirufm"
 version = "0.8.0"
 dependencies = [
- "ab_glyph",
  "libc",
  "niruicons",
  "nirukit",

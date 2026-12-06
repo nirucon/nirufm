@@ -8,7 +8,6 @@ description = "Fast, light NIRU file manager for X11"
 
 [dependencies]
 x11rb = { version = "0.13", features = ["shm"] }
-ab_glyph = "0.2"
 resvg = { version = "0.45", default-features = false }
 png = "0.17"
 toml = "0.8"
