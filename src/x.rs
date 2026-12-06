@@ -336,7 +336,7 @@ impl X {
     /// Copy the canvas to the window and wait until the server has read it.
     pub fn present(&mut self, cv: &Canvas) -> Res<()> {
         let bytes = cv.as_bytes();
-        let (w, h) = (cv.w as u16, cv.h as u16);
+        let (w, h) = (cv.tile.w as u16, cv.tile.h as u16);
         if self.ensure_shm(bytes.len()) {
             let s = self.shm.as_ref().unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), s.addr, bytes.len()) };
@@ -359,11 +359,11 @@ impl X {
             )?;
         } else {
             let max = self.c.maximum_request_bytes().saturating_sub(64).max(4096);
-            let row_bytes = cv.w as usize * 4;
+            let row_bytes = cv.tile.w as usize * 4;
             let rows = (max / row_bytes).max(1);
             let mut y = 0usize;
-            while y < cv.h as usize {
-                let n = rows.min(cv.h as usize - y);
+            while y < cv.tile.h as usize {
+                let n = rows.min(cv.tile.h as usize - y);
                 self.c.put_image(
                     ImageFormat::Z_PIXMAP,
                     self.win,
@@ -649,7 +649,7 @@ impl X {
             .y(y)
             .stack_mode(StackMode::ABOVE);
         if let Some(cv) = cv {
-            aux = aux.width(cv.w as u32).height(cv.h as u32);
+            aux = aux.width(cv.tile.w as u32).height(cv.tile.h as u32);
         }
         let _ = self.c.configure_window(w, &aux);
         let _ = self.c.map_window(w);
@@ -658,8 +658,8 @@ impl X {
                 ImageFormat::Z_PIXMAP,
                 w,
                 self.gc,
-                cv.w as u16,
-                cv.h as u16,
+                cv.tile.w as u16,
+                cv.tile.h as u16,
                 0,
                 0,
                 0,

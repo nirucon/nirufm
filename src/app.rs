@@ -1,13 +1,13 @@
 //! The file manager: tabs, the side panel, the path bar, the icon and list
 //! views, and all keyboard and mouse handling. Drawing happens only when
 //! something changed; between events the process sleeps in `poll`.
-use crate::canvas::{Canvas, Rect};
+use crate::canvas::{Canvas, Rect, Shrink};
 use crate::dir::{self, Entry, SortKey};
 use crate::edit::Key as EditKey;
 use crate::icons::Icons;
 use crate::mime::Mime;
 use crate::places::{self, Place};
-use crate::text::{Size, Text};
+use crate::text::{NameWrap, Size, Text};
 use crate::theme::{self, blend, Palette};
 use crate::x::{Res, X};
 use std::path::{Path, PathBuf};
@@ -1427,8 +1427,8 @@ impl App {
         match ev {
             Event::Expose(e) if e.count == 0 => self.dirty = true,
             Event::ConfigureNotify(e) => {
-                if e.width as i32 != self.cv.w || e.height as i32 != self.cv.h {
-                    self.cv.resize(e.width as i32, e.height as i32);
+                if e.width as i32 != self.cv.tile.w || e.height as i32 != self.cv.tile.h {
+                    self.cv = Canvas::new(e.width as i32, e.height as i32);
                     self.dirty = true;
                 }
             }
@@ -1680,7 +1680,7 @@ impl App {
                 return;
             }
             4 | 5 if x < self.m.side_w => {
-                let max = (self.side_total - self.cv.h).max(0);
+                let max = (self.side_total - self.cv.tile.h).max(0);
                 let d = if b == 4 { -step } else { step };
                 self.side_scroll = (self.side_scroll + d).clamp(0, max);
                 self.dirty = true;
@@ -2187,8 +2187,8 @@ impl App {
         self.content = Rect::new(
             m.side_w + 1,
             top,
-            self.cv.w - m.side_w - 1,
-            self.cv.h - top - m.status_h,
+            self.cv.tile.w - m.side_w - 1,
+            self.cv.tile.h - top - m.status_h,
         );
         if let Some((l, _)) = self.split {
             let half = self.content.w / 2;
@@ -2214,7 +2214,7 @@ impl App {
         let other = if self.active == l { r } else { l };
         let c = self.content;
         let full_x = self.m.side_w + 1;
-        let full_w = self.cv.w - self.m.side_w - 1;
+        let full_w = self.cv.tile.w - self.m.side_w - 1;
         let half = full_w / 2;
         let rect = if other == l {
             Rect::new(full_x, c.y, half - 1, c.h)
@@ -2259,8 +2259,8 @@ impl App {
         self.layout_only();
         self.clamp_scroll();
         let p = self.p;
-        let (w, h) = (self.cv.w, self.cv.h);
-        self.cv.reset_clip();
+        let (w, h) = (self.cv.tile.w, self.cv.tile.h);
+        self.cv.unclip();
         self.cv.fill(Rect::new(0, 0, w, h), p.background);
         self.draw_sidebar();
         self.draw_bar();
@@ -2328,7 +2328,7 @@ impl App {
     fn draw_sidebar(&mut self) {
         let p = self.p;
         let m = &self.m;
-        let (sw, h) = (m.side_w, self.cv.h);
+        let (sw, h) = (m.side_w, self.cv.tile.h);
         self.cv.fill(Rect::new(0, 0, sw, h), p.surface);
         self.cv.fill(Rect::new(sw, 0, 1, h), p.border);
         // The pixel logo heads the panel.
@@ -2452,12 +2452,12 @@ impl App {
             y += row;
         }
         self.side_total = y + self.side_scroll + pad;
-        self.cv.reset_clip();
+        self.cv.unclip();
         // Rows scrolled under the logo row cannot be clicked.
         let top = self.m.bar_h;
         for (r, h) in self.hits.iter_mut() {
             if matches!(h, Hit::Place(_) | Hit::Eject(_)) && r.y < top {
-                *r = r.intersect(&Rect::new(0, top, sw, self.cv.h));
+                *r = r.intersect(&Rect::new(0, top, sw, self.cv.tile.h));
             }
         }
     }
@@ -2465,7 +2465,7 @@ impl App {
     fn draw_bar(&mut self) {
         let p = self.p;
         let (pad, font, bar_h, sw) = (self.m.pad, self.m.font, self.m.bar_h, self.m.side_w);
-        let w = self.cv.w;
+        let w = self.cv.tile.w;
         let bar = Rect::new(sw + 1, 0, w - sw - 1, bar_h);
         self.cv.fill(bar, p.background);
         self.cv
@@ -2478,10 +2478,10 @@ impl App {
             let on = self.view == v;
             if on {
                 self.cv.fill(r, p.selected);
-                self.cv.frame(r, p.accent);
+                self.cv.frame(r, p.accent, 1);
             }
             let col = if on { p.foreground } else { p.muted };
-            view_glyph(&mut self.cv, r.inset((bs / 5).max(2)), v, col);
+            view_glyph(&mut self.cv, r.shrink((bs / 5).max(2)), v, col);
             self.hits.push((r, Hit::View(v)));
             bx += bs + pad / 2;
         }
@@ -2521,7 +2521,8 @@ impl App {
         if let Some(q) = search_shown {
             let r = Rect::new(x, pad / 2, bar.x + bar.w - x - pad, bar_h - pad);
             self.cv.fill(r, p.surface);
-            self.cv.frame(r, if editing { p.accent } else { p.border });
+            self.cv
+                .frame(r, if editing { p.accent } else { p.border }, 1);
             let recent = q == RECENT && !editing;
             let label = if recent {
                 "Recently used files".to_string()
@@ -2536,7 +2537,7 @@ impl App {
                 .draw(&mut self.cv, r.x + pad, ty, &label, font, p.muted);
             let fr = Rect::new(r.x + pad + lw - pad / 2, r.y, r.w - lw - pad, r.h);
             if let Some(ed) = self.search_edit.take() {
-                self.draw_edit(FieldId::Search, (fr, fr.intersect(&r.inset(1))), &ed, true);
+                self.draw_edit(FieldId::Search, (fr, fr.intersect(&r.shrink(1))), &ed, true);
                 self.search_edit = Some(ed);
             } else if !recent {
                 let shown = self.text.ellipsize(&q, font, fr.w - pad);
@@ -2548,9 +2549,9 @@ impl App {
         if let Some(ed) = self.path_edit.take() {
             let r = Rect::new(x, pad / 2, bar.x + bar.w - x - pad, bar_h - pad);
             self.cv.fill(r, p.surface);
-            self.cv.frame(r, p.accent);
+            self.cv.frame(r, p.accent, 1);
             let fr = Rect::new(r.x + pad / 2, r.y, r.w - pad, r.h);
-            self.draw_edit(FieldId::Path, (fr, r.inset(1)), &ed, true);
+            self.draw_edit(FieldId::Path, (fr, r.shrink(1)), &ed, true);
             self.path_edit = Some(ed);
             return;
         }
@@ -2630,7 +2631,7 @@ impl App {
             self.m.bar_h,
             self.m.side_w,
         );
-        let area = Rect::new(sw + 1, bar_h, self.cv.w - sw - 1, tab_h);
+        let area = Rect::new(sw + 1, bar_h, self.cv.tile.w - sw - 1, tab_h);
         self.cv.fill(area, p.surface);
         self.cv
             .fill(Rect::new(area.x, area.y + area.h - 1, area.w, 1), p.border);
@@ -2694,7 +2695,7 @@ impl App {
                 small,
                 p.error,
             );
-            self.cv.reset_clip();
+            self.cv.unclip();
             return;
         }
         if self.tab().shown.is_empty() {
@@ -2707,7 +2708,7 @@ impl App {
             };
             crate::logo::splash(&mut self.cv, c, &p, tag);
             self.draw_filter();
-            self.cv.reset_clip();
+            self.cv.unclip();
             return;
         }
         match self.view {
@@ -2717,7 +2718,7 @@ impl App {
         self.draw_band();
         self.draw_scrollbar();
         self.draw_filter();
-        self.cv.reset_clip();
+        self.cv.unclip();
     }
 
     /// What was typed to filter, in a box at the foot of the folder.
@@ -2737,7 +2738,7 @@ impl App {
         self.cv
             .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 110);
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.accent);
+        self.cv.frame(r, p.accent, 1);
         self.text.draw(
             &mut self.cv,
             r.x + pad,
@@ -2781,14 +2782,15 @@ impl App {
                 continue;
             };
             let sel = self.tab().selected[i];
-            let inner = r.inset(if compact { 1 } else { (2.0 * self.m.s) as i32 });
+            let inner = r.shrink(if compact { 1 } else { (2.0 * self.m.s) as i32 });
             if sel {
                 self.cv.fill(inner, p.selected);
             } else if hover == Some(i) {
                 self.cv.fill(inner, blend(p.background, p.surface, 0.9));
             }
             if i == cursor {
-                self.cv.frame(inner, if sel { p.accent } else { p.border });
+                self.cv
+                    .frame(inner, if sel { p.accent } else { p.border }, 1);
             }
             let col = if e.hidden() { p.muted } else { p.foreground };
             if compact {
@@ -2826,7 +2828,7 @@ impl App {
                     r.y + pad + (icon - img.h) / if self.view == View::Thumbs { 2 } else { 1 },
                 );
                 self.cv
-                    .frame(Rect::new(tx - 1, ty - 1, img.w + 2, img.h + 2), p.border);
+                    .frame(Rect::new(tx - 1, ty - 1, img.w + 2, img.h + 2), p.border, 1);
                 self.cv.image(tx, ty, &img, 255);
                 if e.mime.starts_with("video/") {
                     // A film strip edge marks a video.
@@ -2859,7 +2861,7 @@ impl App {
             } else {
                 max_lines
             };
-            let lines = self.text.wrap(&e.label, font, cell_w - pad, max_lines);
+            let lines = self.text.wrap_name(&e.label, font, cell_w - pad, max_lines);
             let mut ty = r.y + pad + icon + pad / 2;
             for l in lines {
                 let tw = self.text.width(&l, font);
@@ -2930,7 +2932,7 @@ impl App {
                 self.cv.fill(r, blend(p.background, p.surface, 0.45));
             }
             if i == cursor {
-                self.cv.frame(r, if sel { p.accent } else { p.border });
+                self.cv.frame(r, if sel { p.accent } else { p.border }, 1);
             }
             if let Some(img) = self.icon_for(&e, si) {
                 self.cv.image(
@@ -3046,7 +3048,12 @@ impl App {
     fn draw_status(&mut self) {
         let p = self.p;
         let (pad, small, status_h, sw) = (self.m.pad, self.m.small, self.m.status_h, self.m.side_w);
-        let r = Rect::new(sw + 1, self.cv.h - status_h, self.cv.w - sw - 1, status_h);
+        let r = Rect::new(
+            sw + 1,
+            self.cv.tile.h - status_h,
+            self.cv.tile.w - sw - 1,
+            status_h,
+        );
         self.cv.fill(r, p.surface);
         self.cv.fill(Rect::new(r.x, r.y, r.w, 1), p.border);
         let t = self.tab();
@@ -4676,21 +4683,23 @@ impl App {
             .unwrap_or(0);
         let w = label_w + key_w + 5 * pad;
         let h = row * items.len() as i32 + pad;
-        let x = m.x.min(self.cv.w - w - 2).max(0);
-        let y = if m.y + h > self.cv.h {
+        let x = m.x.min(self.cv.tile.w - w - 2).max(0);
+        let y = if m.y + h > self.cv.tile.h {
             (m.y - h).max(0)
         } else {
             m.y
         };
         let r = Rect::new(x, y, w, h);
-        self.hits
-            .push((Rect::new(0, 0, self.cv.w, self.cv.h), Hit::MenuOutside));
+        self.hits.push((
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            Hit::MenuOutside,
+        ));
         // A hard pixel shadow, the retro way.
         let sh = (3.0 * self.m.s) as i32;
         self.cv
             .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 110);
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.border);
+        self.cv.frame(r, p.border, 1);
         for (i, (label, _, key)) in items.iter().enumerate() {
             let ir = Rect::new(r.x + 1, r.y + pad / 2 + i as i32 * row, r.w - 2, row);
             if hover == Some(i) {
@@ -4737,16 +4746,19 @@ impl App {
             .width(&main, font)
             .max(self.text.width(&keys, font))
             + 6 * pad)
-            .min(self.cv.w - 4 * pad);
+            .min(self.cv.tile.w - 4 * pad);
         let h = 2 * font.height + 5 * pad;
-        let r = Rect::new((self.cv.w - w) / 2, (self.cv.h - h) / 2, w, h);
-        self.cv
-            .tint(Rect::new(0, 0, self.cv.w, self.cv.h), p.background, 140);
+        let r = Rect::new((self.cv.tile.w - w) / 2, (self.cv.tile.h - h) / 2, w, h);
+        self.cv.tint(
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            p.background,
+            140,
+        );
         let sh = (4.0 * self.m.s) as i32;
         self.cv
             .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 120);
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.error);
+        self.cv.frame(r, p.error, 1);
         let main = self.text.ellipsize(&main, font, w - 4 * pad);
         self.text.draw(
             &mut self.cv,
@@ -4816,10 +4828,10 @@ impl App {
         let fr = self.rename_field(i);
         self.cv.set_clip(self.content);
         self.cv.fill(fr, p.background);
-        self.cv.frame(fr, p.accent);
-        self.cv.reset_clip();
+        self.cv.frame(fr, p.accent, 1);
+        self.cv.unclip();
         if let Some(rn) = self.rename.take() {
-            let clip = fr.inset(1).intersect(&self.content);
+            let clip = fr.shrink(1).intersect(&self.content);
             self.draw_edit(FieldId::Rename, (fr, clip), &rn.ed, true);
             self.rename = Some(rn);
         }
@@ -4872,7 +4884,7 @@ impl App {
             self.cv
                 .fill(Rect::new(tx + cx, ty, w, font.height), p.accent);
         }
-        self.cv.reset_clip();
+        self.cv.unclip();
     }
 
     /// The dialog for renaming several items, with the new names ahead.
@@ -4893,9 +4905,9 @@ impl App {
             ),
         };
         let rows = plan.len().min(8) as i32;
-        let w = (self.cv.w * 2 / 3)
+        let w = (self.cv.tile.w * 2 / 3)
             .clamp((460.0 * self.m.s) as i32, (760.0 * self.m.s) as i32)
-            .min(self.cv.w - 2 * pad);
+            .min(self.cv.tile.w - 2 * pad);
         let field_h = font.height + pad;
         let line = small.height + pad / 3;
         let h = 4 * pad
@@ -4906,14 +4918,22 @@ impl App {
             + (rows + 1) * line
             + 2 * small.height
             + 3 * pad;
-        let r = Rect::new((self.cv.w - w) / 2, ((self.cv.h - h) / 3).max(0), w, h);
-        self.cv
-            .tint(Rect::new(0, 0, self.cv.w, self.cv.h), p.background, 140);
+        let r = Rect::new(
+            (self.cv.tile.w - w) / 2,
+            ((self.cv.tile.h - h) / 3).max(0),
+            w,
+            h,
+        );
+        self.cv.tint(
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            p.background,
+            140,
+        );
         let sh = (4.0 * self.m.s) as i32;
         self.cv
             .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 120);
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.accent);
+        self.cv.frame(r, p.accent, 1);
         let mut y = r.y + 2 * pad;
         crate::logo::word(
             &mut self.cv,
@@ -4945,18 +4965,18 @@ impl App {
             let fr = Rect::new(r.x + 2 * pad, y, r.w - 4 * pad, field_h);
             self.cv.fill(fr, p.background);
             self.cv
-                .frame(fr, if k == b.field { p.accent } else { p.border });
+                .frame(fr, if k == b.field { p.accent } else { p.border }, 1);
             let ed = if k == 0 { &b.find } else { &b.replace };
-            self.draw_edit(FieldId::Batch(k), (fr, fr.inset(1)), ed, k == b.field);
+            self.draw_edit(FieldId::Batch(k), (fr, fr.shrink(1)), ed, k == b.field);
             y += field_h + pad;
         }
         // The options: a box for regex, a button that steps through the cases.
         let side = (small.height - 2).max(6);
         let bx = Rect::new(r.x + 2 * pad, y + (small.height - side) / 2, side, side);
         self.cv.fill(bx, p.background);
-        self.cv.frame(bx, p.border);
+        self.cv.frame(bx, p.border, 1);
         if b.regex {
-            self.cv.fill(bx.inset((side / 4).max(2)), p.accent);
+            self.cv.fill(bx.shrink((side / 4).max(2)), p.accent);
         }
         let tw = self.text.draw(
             &mut self.cv,
@@ -4982,6 +5002,7 @@ impl App {
             } else {
                 p.accent
             },
+            1,
         );
         self.text
             .draw(&mut self.cv, cx + pad / 2, y, &case, small, p.foreground);
@@ -5141,7 +5162,7 @@ impl App {
         let tx = self.preview_tx.clone();
         let wake = self.wake;
         let types = self.thumb_types.clone();
-        let max = (self.cv.w.max(self.cv.h) as u32).clamp(400, 2048);
+        let max = (self.cv.tile.w.max(self.cv.tile.h) as u32).clamp(400, 2048);
         std::thread::spawn(move || {
             let pv = make_preview(&e, &types, max);
             let _ = tx.send(pv);
@@ -5190,20 +5211,20 @@ impl App {
         let Some(e) = self.tab().all.iter().find(|e| e.path == path).cloned() else {
             return;
         };
-        let full = Rect::new(0, 0, self.cv.w, self.cv.h);
+        let full = Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h);
         self.cv.tint(full, p.background, 170);
-        let margin = (self.cv.w.min(self.cv.h) / 16).max(2 * pad);
+        let margin = (self.cv.tile.w.min(self.cv.tile.h) / 16).max(2 * pad);
         let r = Rect::new(
             margin,
             margin,
-            self.cv.w - 2 * margin,
-            self.cv.h - 2 * margin,
+            self.cv.tile.w - 2 * margin,
+            self.cv.tile.h - 2 * margin,
         );
         let sh = (5.0 * self.m.s) as i32;
         self.cv
             .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 120);
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.border);
+        self.cv.frame(r, p.border, 1);
         // Title row.
         let title_h = font.height + 2 * pad;
         self.cv.fill(
@@ -5290,7 +5311,7 @@ impl App {
                     .draw(&mut self.cv, body.x, y, &l, small, p.foreground);
                 y += small.height;
             }
-            self.cv.reset_clip();
+            self.cv.unclip();
         } else {
             let note = if !pv.ready {
                 "LOADING".to_string()
@@ -5538,9 +5559,9 @@ impl App {
             f.login,
             f.note.clone(),
         );
-        let w = (self.cv.w * 2 / 3)
+        let w = (self.cv.tile.w * 2 / 3)
             .clamp((380.0 * self.m.s) as i32, (640.0 * self.m.s) as i32)
-            .min(self.cv.w - 2 * pad);
+            .min(self.cv.tile.w - 2 * pad);
         let rows = if login { 3 } else { 1 };
         let field_h = font.height + pad;
         let h = 4 * pad
@@ -5548,14 +5569,17 @@ impl App {
             + rows * (field_h + small.height + pad)
             + 2 * small.height
             + 2 * pad;
-        let r = Rect::new((self.cv.w - w) / 2, (self.cv.h - h) / 3, w, h);
-        self.cv
-            .tint(Rect::new(0, 0, self.cv.w, self.cv.h), p.background, 140);
+        let r = Rect::new((self.cv.tile.w - w) / 2, (self.cv.tile.h - h) / 3, w, h);
+        self.cv.tint(
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            p.background,
+            140,
+        );
         let sh = (4.0 * self.m.s) as i32;
         self.cv
             .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 120);
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.accent);
+        self.cv.frame(r, p.accent, 1);
         let mut y = r.y + 2 * pad;
         crate::logo::word(
             &mut self.cv,
@@ -5575,8 +5599,8 @@ impl App {
             let fr = Rect::new(r.x + 2 * pad, y, r.w - 4 * pad, field_h);
             self.cv.fill(fr, p.background);
             self.cv
-                .frame(fr, if k == field { p.accent } else { p.border });
-            self.draw_edit(FieldId::Connect(k), (fr, fr.inset(1)), &eds[k], k == field);
+                .frame(fr, if k == field { p.accent } else { p.border }, 1);
+            self.draw_edit(FieldId::Connect(k), (fr, fr.shrink(1)), &eds[k], k == field);
             y += field_h + pad;
         }
         let hint =
@@ -5983,7 +6007,7 @@ impl App {
         }
         self.cv.tint(r, p.accent, 40);
         for k in 0..w {
-            self.cv.frame(r.inset(k), p.accent);
+            self.cv.frame(r.shrink(k), p.accent, 1);
         }
     }
 }
@@ -6210,7 +6234,7 @@ impl App {
 
     /// Load the current photo and its neighbours; forget the far ones.
     fn gallery_load(&mut self) {
-        let max = (self.cv.w.max(self.cv.h) as u32).clamp(800, 2560);
+        let max = (self.cv.tile.w.max(self.cv.tile.h) as u32).clamp(800, 2560);
         let types = self.thumb_types.clone();
         let Some(g) = self.gallery.as_mut() else {
             return;
@@ -6411,9 +6435,9 @@ impl App {
     fn draw_gallery(&mut self) {
         let p = self.p;
         let (font, small, pad) = (self.m.font, self.m.small, self.m.pad);
-        let (w, h) = (self.cv.w, self.cv.h);
+        let (w, h) = (self.cv.tile.w, self.cv.tile.h);
         self.hits.clear();
-        self.cv.reset_clip();
+        self.cv.unclip();
         let dark = blend(p.background, 0x000000, 0.6);
         self.cv.fill(Rect::new(0, 0, w, h), dark);
         let full = self.gallery.as_ref().is_some_and(|g| g.full);
@@ -6460,7 +6484,7 @@ impl App {
                 };
                 self.cv.image_scaled(&turned, Rect::new(dx, dy, dw, dh));
             }
-            self.cv.reset_clip();
+            self.cv.unclip();
             if cur.mime.starts_with("video/") {
                 // A big pixel play mark over a film.
                 let s = (area.h / 8).max(24);
@@ -6577,7 +6601,7 @@ impl App {
                 }
                 if idx == pos {
                     for d in 0..(2.0 * self.m.s).max(2.0) as i32 {
-                        self.cv.frame(r.inset(-d - 1), p.accent);
+                        self.cv.frame(r.shrink(-d - 1), p.accent, 1);
                     }
                 }
                 self.hits.push((r, Hit::Item(idx)));
@@ -6615,7 +6639,7 @@ impl App {
                 bh,
             );
             self.cv.tint(r, p.background, 210);
-            self.cv.frame(r, p.border);
+            self.cv.frame(r, p.border, 1);
             for (k, l) in lines.iter().enumerate() {
                 let col = if k == 0 { p.foreground } else { p.muted };
                 self.text.draw(
@@ -7167,7 +7191,7 @@ impl App {
             .unwrap_or(0);
         let w = (label_w + val_w + 6 * pad)
             .max((360.0 * self.m.s) as i32)
-            .min(self.cv.w - 4 * pad);
+            .min(self.cv.tile.w - 4 * pad);
         let row_h = small.height + pad / 2;
         let perms = self.props_mode();
         // The permission boxes: a heading, three rows, "executable" for a
@@ -7190,20 +7214,25 @@ impl App {
             + small.height
             + 2 * pad;
         let r = Rect::new(
-            (self.cv.w - w) / 2,
-            ((self.cv.h - h) / 3).max(0),
+            (self.cv.tile.w - w) / 2,
+            ((self.cv.tile.h - h) / 3).max(0),
             w,
-            h.min(self.cv.h),
+            h.min(self.cv.tile.h),
         );
-        self.cv
-            .tint(Rect::new(0, 0, self.cv.w, self.cv.h), p.background, 140);
+        self.cv.tint(
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            p.background,
+            140,
+        );
         let sh = (4.0 * self.m.s) as i32;
         self.cv
             .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 120);
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.accent);
-        self.hits
-            .push((Rect::new(0, 0, self.cv.w, self.cv.h), Hit::MenuOutside));
+        self.cv.frame(r, p.accent, 1);
+        self.hits.push((
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            Hit::MenuOutside,
+        ));
         self.hits.push((r, Hit::Content));
         let t = self.text.ellipsize(&title, font, w - 4 * pad);
         self.text.draw(
@@ -7239,7 +7268,7 @@ impl App {
                 let bw = self.text.width(label, small) + 2 * pad;
                 let br = Rect::new(bx, y, bw, button_h);
                 self.cv.fill(br, p.background);
-                self.cv.frame(br, p.accent);
+                self.cv.frame(br, p.accent, 1);
                 self.text.draw(
                     &mut self.cv,
                     bx + pad,
@@ -7302,11 +7331,11 @@ impl App {
             |cv: &mut Canvas, hits: &mut Vec<(Rect, Hit)>, x: i32, y: i32, on: bool, k: usize| {
                 let b = Rect::new(x, y + (small.height - side) / 2, side, side);
                 cv.fill(b, p.background);
-                cv.frame(b, if focus == k { p.accent } else { p.border });
+                cv.frame(b, if focus == k { p.accent } else { p.border }, 1);
                 if on {
-                    cv.fill(b.inset((side / 4).max(2)), p.accent);
+                    cv.fill(b.shrink((side / 4).max(2)), p.accent);
                 }
-                hits.push((b.inset(-pad / 3), Hit::Perm(k)));
+                hits.push((b.shrink(-pad / 3), Hit::Perm(k)));
             };
         for (who, label) in ["Owner", "Group", "Others"].iter().enumerate() {
             self.text
@@ -7516,9 +7545,9 @@ impl App {
         }
         c.top = c.top.min(max_top);
         let row_h = font.height + pad / 2;
-        let w = (self.cv.w / 2)
+        let w = (self.cv.tile.w / 2)
             .clamp((380.0 * self.m.s) as i32, (560.0 * self.m.s) as i32)
-            .min(self.cv.w - 2 * pad);
+            .min(self.cv.tile.w - 2 * pad);
         let h = 4 * pad
             + font.height
             + small.height
@@ -7527,16 +7556,26 @@ impl App {
             + pad
             + 2 * (small.height + pad / 2)
             + pad;
-        let r = Rect::new((self.cv.w - w) / 2, ((self.cv.h - h) / 3).max(0), w, h);
-        self.cv
-            .tint(Rect::new(0, 0, self.cv.w, self.cv.h), p.background, 140);
+        let r = Rect::new(
+            (self.cv.tile.w - w) / 2,
+            ((self.cv.tile.h - h) / 3).max(0),
+            w,
+            h,
+        );
+        self.cv.tint(
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            p.background,
+            140,
+        );
         let sh = (4.0 * self.m.s) as i32;
         self.cv
             .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 120);
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.accent);
-        self.hits
-            .push((Rect::new(0, 0, self.cv.w, self.cv.h), Hit::MenuOutside));
+        self.cv.frame(r, p.accent, 1);
+        self.hits.push((
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            Hit::MenuOutside,
+        ));
         self.hits.push((r, Hit::Content));
         let mut y = r.y + 2 * pad;
         crate::logo::word(
@@ -7713,9 +7752,9 @@ impl App {
         }
         buttons.push((Choice::KeepBoth, "K  Keep both"));
         buttons.push((Choice::Skip, "S  Skip"));
-        let w = (self.cv.w * 2 / 3)
+        let w = (self.cv.tile.w * 2 / 3)
             .clamp((420.0 * self.m.s) as i32, (680.0 * self.m.s) as i32)
-            .min(self.cv.w - 2 * pad);
+            .min(self.cv.tile.w - 2 * pad);
         let bh = font.height + pad;
         let h = 4 * pad
             + font.height
@@ -7723,17 +7762,27 @@ impl App {
             + 2 * pad
             + bh
             + 2 * (small.height + pad / 2);
-        let r = Rect::new((self.cv.w - w) / 2, ((self.cv.h - h) / 3).max(0), w, h);
-        self.cv
-            .tint(Rect::new(0, 0, self.cv.w, self.cv.h), p.background, 140);
+        let r = Rect::new(
+            (self.cv.tile.w - w) / 2,
+            ((self.cv.tile.h - h) / 3).max(0),
+            w,
+            h,
+        );
+        self.cv.tint(
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            p.background,
+            140,
+        );
         let sh = (4.0 * self.m.s) as i32;
         self.cv
             .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 120);
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.warning);
+        self.cv.frame(r, p.warning, 1);
         // Everything outside the dialog is inert while it is open.
-        self.hits
-            .push((Rect::new(0, 0, self.cv.w, self.cv.h), Hit::MenuOutside));
+        self.hits.push((
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            Hit::MenuOutside,
+        ));
         let mut y = r.y + 2 * pad;
         crate::logo::word(
             &mut self.cv,
@@ -7765,6 +7814,7 @@ impl App {
                 } else {
                     p.border
                 },
+                1,
             );
             self.text.draw(
                 &mut self.cv,
@@ -7944,7 +7994,7 @@ impl App {
         };
         let r = Rect::new(x, y, 5 * u, 6 * u);
         self.cv.fill(r, self.p.background);
-        self.cv.frame(r, col);
+        self.cv.frame(r, col, 1);
         for (row, bits) in glyph.iter().enumerate() {
             for c in 0..3 {
                 if bits & (4 >> c) != 0 {
@@ -8028,7 +8078,7 @@ impl App {
         };
         let r = Rect::new(x, y, 5 * u, 6 * u);
         self.cv.fill(r, self.p.background);
-        self.cv.frame(r, col);
+        self.cv.frame(r, col, 1);
         for (row, bits) in glyph.iter().enumerate() {
             for c in 0..3 {
                 if bits & (4 >> c) != 0 {
@@ -8121,17 +8171,25 @@ impl App {
                 ],
             ),
         ];
-        let col_w = (self.cv.w - 6 * pad) / 2;
+        let col_w = (self.cv.tile.w - 6 * pad) / 2;
         let row = small.height + pad / 3;
         let rows_l = groups[0].1.len() + groups[1].1.len() + 2;
         let rows_r = groups[2].1.len() + groups[3].1.len() + 2;
         let h = (rows_l.max(rows_r) as i32) * row + 4 * pad + 2 * font.height + 2 * pad;
-        let w = self.cv.w - 4 * pad;
-        let r = Rect::new(2 * pad, (self.cv.h - h).max(0) / 2, w, h.min(self.cv.h));
-        self.cv
-            .tint(Rect::new(0, 0, self.cv.w, self.cv.h), p.background, 170);
+        let w = self.cv.tile.w - 4 * pad;
+        let r = Rect::new(
+            2 * pad,
+            (self.cv.tile.h - h).max(0) / 2,
+            w,
+            h.min(self.cv.tile.h),
+        );
+        self.cv.tint(
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            p.background,
+            170,
+        );
         self.cv.fill(r, p.surface);
-        self.cv.frame(r, p.accent);
+        self.cv.frame(r, p.accent, 1);
         let lp = (2.0 * self.m.s).round().max(2.0) as i32;
         crate::logo::word(
             &mut self.cv,
@@ -8708,7 +8766,7 @@ impl App {
         let mut cv = crate::canvas::Canvas::new(cw, ch);
         let p = self.p;
         cv.fill(Rect::new(0, 0, cw, ch), p.surface);
-        cv.frame(Rect::new(0, 0, cw, ch), p.accent);
+        cv.frame(Rect::new(0, 0, cw, ch), p.accent, 1);
         // A pixel block of the accent on the left, like a cursor.
         cv.fill(Rect::new(u, u, u, ch - 2 * u), p.accent);
         self.text.draw(

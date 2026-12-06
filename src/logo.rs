@@ -113,7 +113,7 @@ pub fn window_icons(p: &Palette) -> Vec<(u32, u32, Vec<u32>)> {
             // body
             cv.fill(Rect::new(u, 4 * u, 14 * u, 10 * u), p.accent);
             cv.fill(Rect::new(u, 13 * u, 14 * u, u), dark);
-            let mut px = cv.px.clone();
+            let mut px = cv.pixels().to_vec();
             // "FM" in 3x5 dots for the small sizes, the 5x7 font at 48.
             let mut letters = Canvas::new(s as i32, s as i32);
             if s >= 32 {
@@ -128,14 +128,14 @@ pub fn window_icons(p: &Palette) -> Vec<(u32, u32, Vec<u32>)> {
                     None,
                 );
             }
-            for (i, v) in letters.px.iter().enumerate() {
+            for (i, v) in letters.pixels().iter().enumerate() {
                 if *v != 0 {
                     px[i] = p.background;
                 }
             }
             let argb = px
                 .iter()
-                .zip(cv.px.iter())
+                .zip(cv.pixels().iter())
                 .map(|(v, orig)| if *orig == 0 { 0 } else { 0xff00_0000 | v })
                 .collect();
             (s, s, argb)
