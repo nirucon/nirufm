@@ -46,6 +46,7 @@ Mouse: double-click open · middle-click folder or place: new tab
 
 fn main() {
     let started = std::time::Instant::now();
+    nirukit::app::init("nirufm");
     let mut start: Option<PathBuf> = None;
     for a in std::env::args_os().skip(1) {
         match a.to_str() {

@@ -1,4 +1,5 @@
-//! NIRU suite colours.
+//! NIRU suite colours, on NIRUKIT: its theme files, helpers and built-in
+//! base colours; the palette NIRUFM derives from them is its own.
 //!
 //! The same contract as the other NIRU components: the theme named in
 //! `~/.config/niruwm/config.toml`, a user theme file in
@@ -6,6 +7,8 @@
 //! optional `[colors]` of `~/.config/niruwm/appearance.toml`. NIRUWM publishes
 //! the theme in effect as `_NIRUWM_THEME` on the root window; a change of that
 //! property reloads the palette live.
+pub use nirukit::theme::{config_home, home};
+use nirukit::theme::{luminance, parse_hex, read_toml};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,6 +37,9 @@ impl Palette {
     }
 }
 
+/// NIRUFM's mix of two colours (`x + (y - x) * amount` per channel; it
+/// rounds a few channels one step apart from NIRUKIT's `blend`, so the
+/// colours stay exactly what they were).
 pub fn blend(a: u32, b: u32, amount: f32) -> u32 {
     let mix = |x: u32, y: u32| {
         let x = (x & 0xff) as f32;
@@ -43,27 +49,10 @@ pub fn blend(a: u32, b: u32, amount: f32) -> u32 {
     (mix(a >> 16, b >> 16) << 16) | (mix(a >> 8, b >> 8) << 8) | mix(a, b)
 }
 
-fn luminance(c: u32) -> f32 {
-    let r = ((c >> 16) & 0xff) as f32 / 255.0;
-    let g = ((c >> 8) & 0xff) as f32 / 255.0;
-    let b = (c & 0xff) as f32 / 255.0;
-    0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
 fn builtin(name: &str) -> Option<Palette> {
-    let (background, foreground, muted, border, accent) = match name {
-        "niru-noir" => (0x0f0f10, 0xe5e5e5, 0xa8a8a8, 0x2a2a2d, 0x5a5a60),
-        "niru-nord" => (0x2e3440, 0xeceff4, 0x9aa5b1, 0x3b4252, 0x88c0d0),
-        "niru-satie" => (0x141414, 0xdedad4, 0x8f8b86, 0x2a2724, 0xb08d7d),
-        "niru-carl-larsson" => (0xf3ece0, 0x3b3228, 0x7d6f5f, 0xd8cdbb, 0xa63d2f),
-        "niru-forest-vigil" => (0x0b100c, 0xd8ded2, 0x96a292, 0x2b362c, 0x8aa87e),
-        "niru-blood-of-urdr" => (0x120808, 0xe8d6cf, 0xb09a92, 0x3a1d1b, 0xc96050),
-        "niru-root-and-stone" => (0x17100b, 0xeadfd2, 0xb5a08c, 0x3a2a1e, 0xc19768),
-        "niru-blue-horizon" => (0x0b1821, 0xdce6eb, 0x93a6b2, 0x243846, 0x86aec8),
-        "niru-the-norns" => (0x111110, 0xece9e4, 0xa6a19b, 0x3b3936, 0xc9c2b9),
-        "niru-winter-nights" => (0x1f232b, 0xead9c3, 0xb9aa9a, 0x4e5157, 0xd8c4aa),
-        _ => return None,
-    };
+    // The base colours are NIRUKIT's; the surface and selection tints are
+    // NIRUFM's own.
+    let [background, foreground, muted, border, accent] = nirukit::theme::builtin_colors(name)?;
     Some(Palette {
         background,
         surface: blend(background, foreground, 0.05),
@@ -75,33 +64,6 @@ fn builtin(name: &str) -> Option<Palette> {
         warning: 0xd7b36a,
         error: 0xd77a7a,
     })
-}
-
-pub fn config_home() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home().join(".config"))
-}
-
-pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
-}
-
-fn parse_hex(s: &str) -> Option<u32> {
-    let s = s.trim().trim_start_matches('#');
-    (s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| u32::from_str_radix(s, 16).ok())
-        .flatten()
-}
-
-fn read_toml(path: &Path) -> Option<toml::Value> {
-    std::fs::read_to_string(path)
-        .ok()?
-        .parse::<toml::Value>()
-        .ok()
 }
 
 /// The theme name from the WM (`_NIRUWM_THEME`) or the configuration file.
