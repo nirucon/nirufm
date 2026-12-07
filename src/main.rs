@@ -24,8 +24,8 @@ mod templates;
 mod text;
 mod theme;
 mod thumbs;
-mod x;
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 const HELP: &str = "NIRUFM: the NIRU file manager
@@ -46,6 +46,10 @@ Mouse: double-click open · middle-click folder or place: new tab
 
 fn main() {
     let started = std::time::Instant::now();
+    // NIRUFM's own switch for drawing without MIT-SHM, as NIRUKIT's.
+    if std::env::var_os("NIRUFM_NO_SHM").is_some() {
+        std::env::set_var("NIRU_NO_SHM", "1");
+    }
     nirukit::app::init("nirufm");
     let mut start: Option<PathBuf> = None;
     for a in std::env::args_os().skip(1) {
@@ -63,7 +67,11 @@ fn main() {
                 let s = a.to_string_lossy();
                 let p = s
                     .strip_prefix("file://")
-                    .map(|r| PathBuf::from(percent_decode(r)))
+                    .map(|r| {
+                        PathBuf::from(std::ffi::OsStr::from_bytes(&nirukit::clip::percent_decode(
+                            r.as_bytes(),
+                        )))
+                    })
                     .unwrap_or_else(|| PathBuf::from(&a));
                 start = Some(p);
             }
@@ -81,22 +89,4 @@ fn main() {
             std::process::exit(1);
         }
     }
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }

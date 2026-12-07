@@ -196,7 +196,7 @@ pub fn command(exec: &str, files: &[PathBuf]) -> Vec<String> {
             "%f" | "%u" => {
                 if let Some(f) = files.first() {
                     out.push(if w == "%u" {
-                        crate::x::file_uri(f)
+                        nirukit::clip::file_uri(f)
                     } else {
                         f.to_string_lossy().into_owned()
                     });
@@ -206,7 +206,7 @@ pub fn command(exec: &str, files: &[PathBuf]) -> Vec<String> {
             "%F" | "%U" => {
                 for f in files {
                     out.push(if w == "%U" {
-                        crate::x::file_uri(f)
+                        nirukit::clip::file_uri(f)
                     } else {
                         f.to_string_lossy().into_owned()
                     });

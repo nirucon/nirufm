@@ -9,13 +9,14 @@ use crate::mime::Mime;
 use crate::places::{self, Place};
 use crate::text::{NameWrap, Size, Text};
 use crate::theme::{self, blend, Palette};
-use crate::x::{Res, X};
+use nirukit::clip::{self, Received, Recv};
+use nirukit::x::{Ext, Kind, Res, Spec, X};
+use nirukit::xdnd::{self, DropEv, Over, Released, SourceEv};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
-use x11rb::wrapper::ConnectionExt as _;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
@@ -159,7 +160,11 @@ struct Metrics {
 
 pub struct App {
     x: X,
+    /// The atoms of selections and drag and drop.
+    ext: Ext,
     cv: Canvas,
+    /// The tiles a frame is sent in (kept between frames).
+    tiles: Vec<Rect>,
     text: Text,
     icons: Icons,
     mime: Mime,
@@ -247,9 +252,13 @@ pub struct App {
     press: Option<(i32, i32)>,
     single_on_release: Option<usize>,
     drag: Option<DragOut>,
+    /// A drag dropped on another program: its XdndFinished is awaited and
+    /// the files are served until then.
+    dropped: Option<xdnd::Source>,
     drag_in: Option<DragIn>,
+    /// Drops from other programs.
+    target: xdnd::Target,
     drop_target: Option<DropAt>,
-    dropped_files: Option<Vec<PathBuf>>,
     /// A rubber band being drawn over the files.
     band: Option<crate::band::Band>,
     /// Pixels per step the folder scrolls while a band or a drag is held at
@@ -262,8 +271,7 @@ pub struct App {
     spring: Option<(DropAt, Instant)>,
     /// The label that follows the pointer while files are dragged, and what
     /// it says (it is redrawn only when that changes).
-    label_win: Option<u32>,
-    label_text: String,
+    label: xdnd::Label,
     /// Remembered view per folder: view, zoom, sort, reverse.
     folders: std::collections::HashMap<PathBuf, (View, usize, SortKey, bool)>,
     gallery: Option<Gallery>,
@@ -332,15 +340,11 @@ const SPRING: Duration = Duration::from_millis(800);
 /// Files being dragged out of this window.
 struct DragOut {
     files: Vec<PathBuf>,
-    target: Option<(Window, u32)>,
-    accepted: bool,
-    finished_wait: Option<Instant>,
+    src: xdnd::Source,
 }
 
 /// Another program dragging over this window.
 struct DragIn {
-    source: Window,
-    version: u32,
     files_offered: bool,
     move_offered: bool,
 }
@@ -568,7 +572,17 @@ impl App {
         let text = Text::new(theme::configured_font_path(&base).as_deref())?;
         let s = (font_px / 15.0).clamp(0.6, 3.0);
         let m = metrics(&text, font_px, s, ZOOM_DEFAULT);
-        let x = X::open((1120.0 * s) as u16, (720.0 * s) as u16, "NIRUFM")?;
+        let mut x = X::open(&Spec {
+            pos: (0, 0),
+            size: ((1120.0 * s) as u16, (720.0 * s) as u16),
+            min: (1, 1),
+            title: "NIRUFM",
+            class: "nirufm\0NIRUFM",
+            kind: Kind::Normal,
+        })?;
+        // Files can be dropped on the window (XDND version 5).
+        let ext = x.ext();
+        x.set_xdnd_aware(x.win)?;
         let theme_name = x
             .root_theme()
             .unwrap_or_else(|| theme::configured_theme(&base));
@@ -619,6 +633,8 @@ impl App {
             icons: Icons::new(&p, crate::icons::configured_style(&theme::config_home())),
             mime: Mime::load(),
             x,
+            ext,
+            tiles: Vec::new(),
             text,
             p,
             theme: theme_name,
@@ -687,16 +703,16 @@ impl App {
             press: None,
             single_on_release: None,
             drag: None,
+            dropped: None,
             drag_in: None,
+            target: xdnd::Target::new(),
             drop_target: None,
-            dropped_files: None,
             band: None,
             edge: 0,
             edge_next: None,
             pointer: (0, 0),
             spring: None,
-            label_win: None,
-            label_text: String::new(),
+            label: xdnd::Label::default(),
             folders: load_folders(),
             gallery: None,
             search_edit: None,
@@ -1192,6 +1208,52 @@ impl App {
 
     // -------------------------------------------------------------- events
 
+    /// Send the frame: the window canvas is copied into NIRUKIT's shared
+    /// segment a tile at a time (one round trip per full segment), or sent
+    /// with `PutImage` without MIT-SHM. Returns when the server has read it.
+    fn present(&mut self) -> Res<()> {
+        let full = self.cv.tile;
+        if !self.x.has_shm() {
+            self.x.present(&self.cv, 0)?;
+            return self.x.sync();
+        }
+        self.tiles.clear();
+        X::tiles(full, &mut self.tiles);
+        let mut offset = 0usize;
+        for t in &self.tiles {
+            let px = (t.w * t.h).max(0) as usize;
+            if offset + px > nirukit::x::TILE_PIXELS {
+                self.x.sync()?;
+                offset = 0;
+            }
+            let Some(mut cv) = self.x.canvas_at(offset) else {
+                continue;
+            };
+            cv.set_tile(*t);
+            cv.blit(full, self.cv.pixels());
+            self.x.present(&cv, offset)?;
+            offset += px;
+        }
+        self.x.sync()
+    }
+
+    /// Own the CLIPBOARD with what was copied: files (copied or cut) or
+    /// text from a field.
+    fn own_clipboard(&mut self) {
+        let offer = match (&self.clip, &self.clip_text) {
+            (Some((files, cut)), _) => clip::Offer::files(&self.ext, files, *cut),
+            (None, Some(text)) => clip::Offer::text(&self.ext, text),
+            (None, None) => return,
+        };
+        let _ = self.x.own_selection(self.x.atoms.clipboard, offer);
+    }
+
+    /// Ask the clipboard's owner for `target`; the answer comes to `pasted`.
+    fn request_clipboard(&mut self, target: Atom) {
+        let cb = self.x.atoms.clipboard;
+        let _ = self.x.request_selection(cb, target, x11rb::CURRENT_TIME);
+    }
+
     pub fn run(&mut self) -> Res<()> {
         let xfd = {
             use std::os::fd::AsRawFd;
@@ -1241,7 +1303,7 @@ impl App {
             }
             if self.dirty {
                 self.draw();
-                self.x.present(&self.cv)?;
+                self.present()?;
                 self.dirty = false;
                 if !self.shown_once {
                     self.shown_once = true;
@@ -1424,6 +1486,34 @@ impl App {
     }
 
     fn event(&mut self, ev: Event) -> Res<()> {
+        // Drag and drop and selections first: NIRUKIT's X layer.
+        if let Some(d) = self.target.handle(&mut self.x, &ev) {
+            self.drop_event(d);
+            return Ok(());
+        }
+        if let Some(d) = self.drag.as_mut() {
+            if d.src.handle(&mut self.x, &ev).is_some() {
+                return Ok(());
+            }
+        }
+        if let Some(src) = self.dropped.as_mut() {
+            if let Some(SourceEv::Finished { .. }) = src.handle(&mut self.x, &ev) {
+                self.dropped = None;
+                return Ok(());
+            }
+        }
+        let sel_prop = self.x.atoms.sel_prop;
+        match self.x.receive(&ev, Some(sel_prop)) {
+            Some(Recv::Done(r)) => {
+                self.pasted(r);
+                return Ok(());
+            }
+            Some(Recv::Pending) => return Ok(()),
+            None => {}
+        }
+        if self.x.serve_incr(&ev) || self.x.sub_event(&ev).is_some() {
+            return Ok(());
+        }
         match ev {
             Event::Expose(e) if e.count == 0 => self.dirty = true,
             Event::ConfigureNotify(e) => {
@@ -1431,9 +1521,6 @@ impl App {
                     self.cv = Canvas::new(e.width as i32, e.height as i32);
                     self.dirty = true;
                 }
-            }
-            Event::ClientMessage(e) if self.is_xdnd(e.type_) => {
-                self.xdnd_message(e.type_, e.data.as_data32())
             }
             Event::ClientMessage(e) => {
                 if e.type_ == self.x.atoms.wm_protocols
@@ -1447,24 +1534,13 @@ impl App {
                     self.reload_theme();
                 }
             }
+            // The clipboard (files or text) and the files of a drag are
+            // served from their offers; anything else is refused.
             Event::SelectionRequest(e) => {
-                if e.selection == self.x.atoms.xdnd_selection {
-                    if let Some(d) = &self.drag {
-                        let _ = self.x.answer(&e, &d.files.clone(), false);
-                    } else if let Some(files) = self.dropped_files.clone() {
-                        let _ = self.x.answer(&e, &files, false);
-                    }
-                } else if let Some((files, cut)) = self.clip.clone() {
-                    let _ = self.x.answer(&e, &files, cut);
-                } else if let Some(text) = &self.clip_text {
-                    let _ = self.x.answer_text(&e, text);
+                if !self.x.serve(&e) {
+                    let _ = self.x.notify_selection(&e, x11rb::NONE);
                 }
             }
-            Event::SelectionClear(_) => {}
-            Event::SelectionNotify(e) if e.selection == self.x.atoms.xdnd_selection => {
-                self.drop_data(e.property)
-            }
-            Event::SelectionNotify(e) => self.pasted(e.target, e.property),
             Event::ButtonRelease(_) if self.gallery.is_some() => {
                 if let Some(g) = self.gallery.as_mut() {
                     g.grab = None;
@@ -3458,7 +3534,7 @@ impl App {
                 let n = sel.len();
                 self.clip = Some((sel, cut));
                 self.clip_text = None;
-                let _ = self.x.own_clipboard();
+                self.own_clipboard();
                 self.flash(format!(
                     "{} {n} item{}",
                     if cut { "Cut" } else { "Copied" },
@@ -3472,16 +3548,16 @@ impl App {
                 // Paths as text for a terminal; pasting here still copies.
                 self.clip = Some((sel, false));
                 self.clip_text = None;
-                let _ = self.x.own_clipboard();
+                self.own_clipboard();
                 self.flash("Copied the paths".into());
             }
             Act::Paste => {
-                if self.x.owns_clipboard() {
+                if self.x.owns(self.x.atoms.clipboard) {
                     if let Some((files, cut)) = self.clip.clone() {
                         self.paste_files(files, cut);
                     }
                 } else {
-                    let _ = self.x.request_clipboard(self.x.atoms.gnome_copied);
+                    self.request_clipboard(self.ext.gnome_copied);
                 }
             }
             Act::Rename => self.start_rename(),
@@ -3661,10 +3737,7 @@ impl App {
                     .take()
                     .and_then(|i| self.places.get(i).cloned())
                 {
-                    let uri = pl
-                        .uri
-                        .clone()
-                        .unwrap_or_else(|| crate::x::file_uri(&pl.path));
+                    let uri = pl.uri.clone().unwrap_or_else(|| clip::file_uri(&pl.path));
                     let _ = crate::remote::remove_bookmark(&uri);
                     self.refresh_places();
                 }
@@ -3807,7 +3880,9 @@ impl App {
         }
         let dst = self.tab().path.clone();
         if cut {
+            // Moved files cannot be pasted again: the clipboard is empty.
             self.clip = None;
+            self.x.clear_offer(self.x.atoms.clipboard);
             self.submit(crate::ops::Job::Move { srcs: files, dst });
         } else {
             self.submit(crate::ops::Job::Copy { srcs: files, dst });
@@ -3815,30 +3890,27 @@ impl App {
     }
 
     /// The answer to our clipboard request from another program.
-    fn pasted(&mut self, target: u32, property: u32) {
-        if target == self.x.atoms.utf8 {
+    fn pasted(&mut self, r: Received) {
+        if r.target == self.ext.utf8 {
             // Text a text field asked for (Ctrl+V while renaming).
-            if property != x11rb::NONE {
-                if let Some(data) = self.x.take_selection() {
-                    self.insert_in_field(&String::from_utf8_lossy(&data));
-                }
+            if let Some(data) = r.data.filter(|d| !d.is_empty()) {
+                self.insert_in_field(&String::from_utf8_lossy(&data));
             }
             return;
         }
-        let a = &self.x.atoms;
-        if property == x11rb::NONE {
+        let Some(data) = r.data else {
             // No files in that format: try the plain URI list once.
-            if target == a.gnome_copied {
-                let _ = self.x.request_clipboard(a.uri_list);
+            if r.target == self.ext.gnome_copied {
+                self.request_clipboard(self.ext.uri_list);
             } else {
                 self.flash_error("The clipboard has no files".into());
             }
             return;
-        }
-        let Some(data) = self.x.take_selection() else {
-            return;
         };
-        let (files, cut) = crate::x::parse_uris(&data);
+        if data.is_empty() {
+            return;
+        }
+        let (files, cut) = clip::parse_uri_list(&data);
         self.paste_files(files, cut);
     }
 
@@ -4003,10 +4075,7 @@ impl App {
         if name.trim() == pl.label {
             return;
         }
-        let uri = pl
-            .uri
-            .clone()
-            .unwrap_or_else(|| crate::x::file_uri(&pl.path));
+        let uri = pl.uri.clone().unwrap_or_else(|| clip::file_uri(&pl.path));
         match crate::remote::rename_bookmark(&uri, &name) {
             Ok(()) => self.refresh_places(),
             Err(e) => self.flash_error(format!("Could not rename the bookmark: {e}")),
@@ -4271,14 +4340,14 @@ impl App {
         }
         self.clip = None;
         self.clip_text = Some(s);
-        let _ = self.x.own_clipboard();
+        self.own_clipboard();
     }
 
     /// Ctrl+V in a text field: our own clipboard at once (files give their
     /// names), another program's when its answer comes (see `pasted`).
     fn paste_text(&mut self) {
-        if !self.x.owns_clipboard() {
-            let _ = self.x.request_clipboard(self.x.atoms.utf8);
+        if !self.x.owns(self.x.atoms.clipboard) {
+            self.request_clipboard(self.ext.utf8);
             return;
         }
         let s = match (&self.clip, &self.clip_text) {
@@ -5411,13 +5480,7 @@ fn make_preview(e: &Entry, types: &std::collections::HashMap<String, ()>, max: u
         // The system thumbnailer at full preview size; not cached.
         let th = crate::thumbs::thumbnailer_for(&e.mime);
         if let Some(exec) = th {
-            if crate::thumbs::run_thumbnailer(
-                &exec,
-                &e.path,
-                &crate::x::file_uri(&e.path),
-                &tmp,
-                max,
-            ) {
+            if crate::thumbs::run_thumbnailer(&exec, &e.path, &clip::file_uri(&e.path), &tmp, max) {
                 pv.image = std::fs::read(&tmp)
                     .ok()
                     .and_then(|d| crate::icons::decode_png(&d));
@@ -5626,19 +5689,6 @@ impl App {
 }
 
 impl App {
-    fn is_xdnd(&self, t: u32) -> bool {
-        let a = &self.x.atoms;
-        [
-            a.xdnd_enter,
-            a.xdnd_position,
-            a.xdnd_status,
-            a.xdnd_leave,
-            a.xdnd_drop,
-            a.xdnd_finished,
-        ]
-        .contains(&t)
-    }
-
     /// Where a drop at window position (x, y) lands, if anywhere.
     fn drop_at(&self, x: i32, y: i32, dragged: &[PathBuf]) -> Option<DropAt> {
         let ok = |p: &Path| !dragged.iter().any(|d| p.starts_with(d));
@@ -5686,57 +5736,25 @@ impl App {
                 self.press = None;
                 return;
             }
-            let a = &self.x.atoms;
-            let _ = self
-                .x
-                .c
-                .set_selection_owner(self.x.win, a.xdnd_selection, x11rb::CURRENT_TIME);
-            let _ = self.x.c.change_property32(
-                PropMode::REPLACE,
-                self.x.win,
-                a.xdnd_type_list,
-                AtomEnum::ATOM,
-                &[a.uri_list, a.utf8],
-            );
-            self.x.grab();
+            // The files are served on XdndSelection while the drag lasts
+            // (and after a drop until the target has finished).
+            self.dropped = None;
+            let (win, e) = (self.x.win, self.ext);
+            let offer = clip::Offer::files(&e, &files, false);
+            let src = xdnd::Source::start(&mut self.x, win, &[e.uri_list, e.utf8], offer, &[win]);
             self.single_on_release = None;
-            self.drag = Some(DragOut {
-                files,
-                target: None,
-                accepted: false,
-                finished_wait: None,
-            });
+            self.drag = Some(DragOut { files, src });
         }
-        let target = self.x.xdnd_target(rx, ry);
-        let own = target.is_some_and(|(w, _)| w == self.x.win);
-        let files = self
-            .drag
-            .as_ref()
-            .map(|d| d.files.clone())
-            .unwrap_or_default();
-        let prev = self.drag.as_ref().and_then(|d| d.target);
-        let a = (
-            self.x.atoms.xdnd_enter,
-            self.x.atoms.xdnd_leave,
-            self.x.atoms.xdnd_position,
-            self.x.atoms.uri_list,
-            self.x.atoms.utf8,
-        );
-        let win = self.x.win;
-        if prev.map(|p| p.0) != target.map(|t| t.0) {
-            if let Some((w, _)) = prev.filter(|p| p.0 != win) {
-                self.x.send_client(w, a.1, [win, 0, 0, 0, 0]);
-            }
-            if let Some((w, v)) = target.filter(|t| t.0 != win) {
-                self.x.send_client(w, a.0, [win, v << 24, a.3, a.4, 0]);
-            }
-            if let Some(d) = self.drag.as_mut() {
-                d.target = target;
-                d.accepted = false;
-            }
-        }
+        let action = if state.contains(KeyButMask::SHIFT) {
+            self.ext.xdnd_move
+        } else {
+            self.ext.xdnd_copy
+        };
+        let Some(d) = self.drag.as_mut() else { return };
+        let over = d.src.motion(&mut self.x, rx, ry, action);
+        let files = d.files.clone();
         self.pointer = (x, y);
-        if own {
+        if let Over::Internal(_) = over {
             let at = self.drop_at(x, y, &files);
             self.set_drop_target(at);
             self.edge = if self.content.x <= x && x < self.content.x + self.content.w {
@@ -5750,16 +5768,6 @@ impl App {
             if self.drop_target.take().is_some() {
                 self.dirty = true;
             }
-            if let Some((w, _)) = target {
-                let copy = !state.contains(KeyButMask::SHIFT);
-                let action = if copy {
-                    self.x.atoms.xdnd_copy
-                } else {
-                    self.x.atoms.xdnd_move
-                };
-                let pos = ((rx as u16 as u32) << 16) | ry as u16 as u32;
-                self.x.send_client(w, a.2, [win, 0, pos, 0, action]);
-            }
         }
         self.drag_label(rx, ry, state);
     }
@@ -5772,14 +5780,14 @@ impl App {
             }
             return;
         };
-        self.x.ungrab();
+        let mut src = d.src;
+        let released = src.release(&mut self.x);
         self.hide_drag_label();
         self.spring = None;
         self.edge = 0;
         self.edge_next = None;
-        let win = self.x.win;
-        match d.target {
-            Some((w, _)) if w == win => {
+        match released {
+            Released::Internal(_) => {
                 let at = self.drop_target.take();
                 if let Some(dest) = at.and_then(|a| self.drop_dir(&a)) {
                     let ctrl = state.contains(KeyButMask::CONTROL);
@@ -5788,17 +5796,9 @@ impl App {
                 }
                 let _ = (x, y);
             }
-            Some((w, _)) if d.accepted => {
-                self.x
-                    .send_client(w, self.x.atoms.xdnd_drop, [win, 0, 0, 0, 0]);
-                // Keep answering XdndSelection requests for these files.
-                self.dropped_files = Some(d.files);
-                let _ = d.finished_wait;
-            }
-            Some((w, _)) => self
-                .x
-                .send_client(w, self.x.atoms.xdnd_leave, [win, 0, 0, 0, 0]),
-            None => {}
+            // The files stay served until the target has finished.
+            Released::Dropped(_) => self.dropped = Some(src),
+            Released::Refused | Released::Nowhere => {}
         }
         self.dirty = true;
     }
@@ -5830,111 +5830,74 @@ impl App {
         }
     }
 
-    fn xdnd_message(&mut self, t: u32, d: [u32; 5]) {
-        let a = (
-            self.x.atoms.xdnd_enter,
-            self.x.atoms.xdnd_position,
-            self.x.atoms.xdnd_status,
-            self.x.atoms.xdnd_leave,
-            self.x.atoms.xdnd_drop,
-            self.x.atoms.xdnd_finished,
-        );
-        let win = self.x.win;
-        if t == a.2 {
-            // XdndStatus: the program under the pointer would take the drop.
-            if let Some(dr) = self.drag.as_mut() {
-                dr.accepted = d[1] & 1 == 1;
+    /// Another program dragging over this window: say per position
+    /// whether a drop would be taken, then fetch the files and copy them
+    /// where they were dropped.
+    fn drop_event(&mut self, ev: DropEv) {
+        match ev {
+            DropEv::Enter { .. } => {
+                self.drag_in = Some(DragIn {
+                    files_offered: self.target.offers(self.ext.uri_list),
+                    move_offered: false,
+                });
             }
-        } else if t == a.5 {
-            self.dropped_files = None;
-        } else if t == a.0 {
-            let source = d[0];
-            let version = d[1] >> 24;
-            let mut types: Vec<u32> = d[2..5].iter().copied().filter(|x| *x != 0).collect();
-            if d[1] & 1 == 1 {
-                if let Some(v) = self
-                    .x
-                    .c
-                    .get_property(
-                        false,
-                        source,
-                        self.x.atoms.xdnd_type_list,
-                        AtomEnum::ATOM,
-                        0,
-                        64,
-                    )
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                {
-                    types = v.value32().map(|i| i.collect()).unwrap_or_default();
+            DropEv::Position {
+                x: wx,
+                y: wy,
+                action,
+                ..
+            } => {
+                let Some(din) = self.drag_in.as_mut() else {
+                    return;
+                };
+                din.move_offered = action == self.ext.xdnd_move;
+                let (offered, mv) = (din.files_offered, din.move_offered);
+                let at = if offered {
+                    self.drop_at(wx, wy, &[])
+                } else {
+                    None
+                };
+                self.pointer = (wx, wy);
+                self.edge = if at.is_some() {
+                    self.edge_speed_at(wy)
+                } else {
+                    0
+                };
+                let accept = at.is_some();
+                self.set_drop_target(at);
+                let action = if mv {
+                    self.ext.xdnd_move
+                } else {
+                    self.ext.xdnd_copy
+                };
+                // Keep sending positions: the target changes per item.
+                self.target.status(&mut self.x, accept, true, action);
+            }
+            DropEv::Leave => {
+                self.drag_in = None;
+                self.spring = None;
+                self.edge = 0;
+                if self.drop_target.take().is_some() {
+                    self.dirty = true;
                 }
             }
-            let files_offered = types.contains(&self.x.atoms.uri_list);
-            self.drag_in = Some(DragIn {
-                source,
-                version,
-                files_offered,
-                move_offered: false,
-            });
-        } else if t == a.1 {
-            let Some(din) = self.drag_in.as_mut() else {
-                return;
-            };
-            din.move_offered = d[4] == self.x.atoms.xdnd_move;
-            let (rx, ry) = ((d[2] >> 16) as i16, (d[2] & 0xffff) as i16);
-            let (wx, wy) = self.x.to_window(rx, ry);
-            let (src, offered) = (din.source, din.files_offered);
-            let mv = din.move_offered;
-            let at = if offered {
-                self.drop_at(wx, wy, &[])
-            } else {
-                None
-            };
-            self.pointer = (wx, wy);
-            self.edge = if at.is_some() {
-                self.edge_speed_at(wy)
-            } else {
-                0
-            };
-            let accept = u32::from(at.is_some());
-            self.set_drop_target(at);
-            let action = if mv {
-                self.x.atoms.xdnd_move
-            } else {
-                self.x.atoms.xdnd_copy
-            };
-            // Bit 1: keep sending positions, the target changes per item.
-            self.x
-                .send_client(src, a.2, [win, accept | 2, 0, 0, action]);
-        } else if t == a.3 {
-            self.drag_in = None;
-            self.spring = None;
-            self.edge = 0;
-            if self.drop_target.take().is_some() {
-                self.dirty = true;
+            DropEv::Drop { time } => {
+                if self.drag_in.as_ref().is_some_and(|x| x.files_offered)
+                    && self.drop_target.is_some()
+                {
+                    self.target.fetch(&mut self.x, self.ext.uri_list, time);
+                } else if self.drag_in.take().is_some() {
+                    self.target.finish(&mut self.x, false, 0);
+                    self.drop_target = None;
+                    self.dirty = true;
+                }
             }
-        } else if t == a.4 {
-            let time = d[2];
-            if self.drag_in.as_ref().is_some_and(|x| x.files_offered) && self.drop_target.is_some()
-            {
-                let _ = self.x.c.convert_selection(
-                    win,
-                    self.x.atoms.xdnd_selection,
-                    self.x.atoms.uri_list,
-                    self.x.atoms.dnd_prop,
-                    time,
-                );
-                let _ = self.x.c.flush();
-            } else if let Some(din) = self.drag_in.take() {
-                self.x.send_client(din.source, a.5, [win, 0, 0, 0, 0]);
-                self.drop_target = None;
-                self.dirty = true;
-            }
+            DropEv::Data { data, .. } => self.drop_data(data),
         }
     }
 
     /// The dropped data arrived: copy the files where they were dropped.
-    fn drop_data(&mut self, property: u32) {
+    fn drop_data(&mut self, data: Option<Vec<u8>>) {
         let din = self.drag_in.take();
         let at = self.drop_target.take();
         self.spring = None;
@@ -5942,36 +5905,21 @@ impl App {
         self.dirty = true;
         // The other program asked for a move (usually Shift held there).
         let mv = din.as_ref().is_some_and(|d| d.move_offered);
-        let win = self.x.win;
         let mut ok = false;
-        if property != x11rb::NONE {
-            let data = self
-                .x
-                .c
-                .get_property(true, win, self.x.atoms.dnd_prop, AtomEnum::ANY, 0, 1 << 24)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.value);
-            if let (Some(data), Some(dest)) = (data, at.and_then(|a| self.drop_dir(&a))) {
-                let (files, _) = crate::x::parse_uris(&data);
-                if !files.is_empty() {
-                    ok = true;
-                    self.drop_files(files, dest, !mv, mv);
-                }
+        if let (Some(data), Some(dest)) = (data, at.and_then(|a| self.drop_dir(&a))) {
+            let (files, _) = clip::parse_uri_list(&data);
+            if !files.is_empty() {
+                ok = true;
+                self.drop_files(files, dest, !mv, mv);
             }
         }
-        if let Some(d) = din {
-            let _ = d.version;
-            let action = match (ok, mv) {
-                (false, _) => 0,
-                (true, true) => self.x.atoms.xdnd_move,
-                (true, false) => self.x.atoms.xdnd_copy,
+        if din.is_some() {
+            let action = if mv {
+                self.ext.xdnd_move
+            } else {
+                self.ext.xdnd_copy
             };
-            self.x.send_client(
-                d.source,
-                self.x.atoms.xdnd_finished,
-                [win, u32::from(ok), action, 0, 0],
-            );
+            self.target.finish(&mut self.x, ok, action);
         }
     }
 
@@ -6216,7 +6164,7 @@ impl App {
     fn close_gallery(&mut self) {
         if let Some(g) = self.gallery.take() {
             if g.full {
-                self.x.toggle_fullscreen(false);
+                let _ = self.x.set_fullscreen(false);
             }
             // The browser shows where the gallery ended.
             let here = g.items[g.pos].path.clone();
@@ -6307,7 +6255,7 @@ impl App {
             0xff1b => {
                 if g.full {
                     g.full = false;
-                    self.x.toggle_fullscreen(false);
+                    let _ = self.x.set_fullscreen(false);
                 } else {
                     self.close_gallery();
                 }
@@ -6340,7 +6288,7 @@ impl App {
                 // f, F11
                 g.full = !g.full;
                 let on = g.full;
-                self.x.toggle_fullscreen(on);
+                let _ = self.x.set_fullscreen(on);
             }
             0x2b | 0x3d | 0xffab => g.zoom = (g.zoom * 1.25).min(16.0),
             0x2d | 0xffad => g.zoom = (g.zoom / 1.25).max(1.0),
@@ -6372,7 +6320,7 @@ impl App {
             0x63 if ctrl => {
                 self.clip = Some((vec![cur.path.clone()], false));
                 self.clip_text = None;
-                let _ = self.x.own_clipboard();
+                self.own_clipboard();
                 self.flash(format!("Copied {}", cur.label));
             }
             0xffff => {
@@ -6425,7 +6373,7 @@ impl App {
         if double {
             g.full = !g.full;
             let on = g.full;
-            self.x.toggle_fullscreen(on);
+            let _ = self.x.set_fullscreen(on);
         } else {
             g.grab = Some((x, y, g.pan.0, g.pan.1));
         }
@@ -8712,7 +8660,7 @@ impl App {
         } else {
             format!("{n} items")
         };
-        let own = d.target.is_some_and(|(w, _)| w == self.x.win);
+        let own = d.src.target.is_some_and(|(w, _)| w == self.x.win);
         let verb = if own {
             match self.drop_target.as_ref().and_then(|a| self.drop_dir(a)) {
                 Some(dest) => {
@@ -8735,7 +8683,7 @@ impl App {
                 }
                 None => String::new(),
             }
-        } else if d.accepted {
+        } else if d.src.accepted {
             if state.contains(KeyButMask::SHIFT) {
                 "move".into()
             } else {
@@ -8749,57 +8697,44 @@ impl App {
         } else {
             format!("{what} · {verb}")
         };
-        if self.label_win.is_none() {
-            self.label_win = self.x.label_window();
-        }
-        let Some(w) = self.label_win else { return };
         let (lx, ly) = (rx as i32 + 18, ry as i32 + 20);
-        if text == self.label_text {
-            self.x.show_label(w, lx, ly, None);
+        if text == self.label.text {
+            self.label.show(&mut self.x, lx, ly, None);
             return;
         }
         let (small, pad) = (self.m.small, self.m.pad);
         let text = self.text.ellipsize(&text, small, (360.0 * self.m.s) as i32);
         let u = (2.0 * self.m.s).max(2.0) as i32;
-        let tw = self.text.width(&text, small);
-        let (cw, ch) = (tw + 2 * pad + 3 * u, small.height + pad);
-        let mut cv = crate::canvas::Canvas::new(cw, ch);
         let p = self.p;
-        cv.fill(Rect::new(0, 0, cw, ch), p.surface);
-        cv.frame(Rect::new(0, 0, cw, ch), p.accent, 1);
-        // A pixel block of the accent on the left, like a cursor.
-        cv.fill(Rect::new(u, u, u, ch - 2 * u), p.accent);
-        self.text.draw(
-            &mut cv,
-            pad + 2 * u,
-            (ch - small.height) / 2,
+        let ink = if verb.is_empty() {
+            p.muted
+        } else {
+            p.foreground
+        };
+        let cv = xdnd::label_canvas(
+            &mut self.text,
             &text,
             small,
-            if verb.is_empty() {
-                p.muted
-            } else {
-                p.foreground
-            },
+            pad,
+            u,
+            p.surface,
+            p.accent,
+            ink,
         );
-        self.label_text = text;
-        self.x.show_label(w, lx, ly, Some(&cv));
+        self.label.text = text;
+        self.label.show(&mut self.x, lx, ly, Some(&cv));
     }
 
     fn hide_drag_label(&mut self) {
-        if let Some(w) = self.label_win {
-            self.x.hide_label(w);
-        }
-        self.label_text.clear();
+        self.label.hide(&mut self.x);
     }
 
     /// Esc during a drag out of this window: nothing is dropped.
     fn drag_cancel(&mut self) {
-        let Some(d) = self.drag.take() else { return };
-        self.x.ungrab();
-        if let Some((w, _)) = d.target.filter(|t| t.0 != self.x.win) {
-            self.x
-                .send_client(w, self.x.atoms.xdnd_leave, [self.x.win, 0, 0, 0, 0]);
-        }
+        let Some(mut d) = self.drag.take() else {
+            return;
+        };
+        d.src.cancel(&mut self.x);
         self.press = None;
         self.drop_target = None;
         self.spring = None;

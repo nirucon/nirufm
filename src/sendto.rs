@@ -63,7 +63,7 @@ pub fn mail(files: &[PathBuf], xdg_email: bool, thunderbird: bool) -> Option<Com
     if thunderbird {
         // Thunderbird reads a comma-separated list of file URIs; commas and
         // quotes in names are percent-encoded by `file_uri`.
-        let list: Vec<String> = files.iter().map(|f| crate::x::file_uri(f)).collect();
+        let list: Vec<String> = files.iter().map(|f| nirukit::clip::file_uri(f)).collect();
         return Some((
             "thunderbird",
             vec![

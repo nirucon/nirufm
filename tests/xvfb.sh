@@ -1,7 +1,8 @@
 #!/bin/sh
 # X11 end-to-end checks in a private Xvfb: first frame, file operations
 # (copy, trash, undo, rename) and drag and drop inside a window and between
-# two windows. Usage: tests/xvfb.sh PATH/TO/nirufm
+# two windows, and the clipboard with another program (xclip).
+# Usage: tests/xvfb.sh PATH/TO/nirufm [DISPLAY_NUMBER]
 set -eu
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 SB=$(mktemp -d)
@@ -11,7 +12,7 @@ trap cleanup EXIT INT TERM
 export HOME=$SB/home XDG_DATA_HOME=$SB/data XDG_CONFIG_HOME=$SB/config XDG_CACHE_HOME=$SB/cache
 mkdir -p "$HOME" "$SB/a/photos" "$SB/b" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 echo one > "$SB/a/notes.txt"; echo two > "$SB/a/second.txt"
-D=:$((70 + $$ % 20))
+D=:${2:-$((70 + $$ % 20))}
 Xvfb "$D" -screen 0 1600x800x24 -nolisten tcp >/dev/null 2>&1 &
 PIDS="$PIDS $!"
 export DISPLAY=$D
@@ -101,6 +102,45 @@ for x in 520 700 1000 1200 1350 1400; do xdotool mousemove $x 300; sleep 0.08; d
 sleep 0.3; xdotool mouseup 1; sleep 1.2
 [ -f "$SB/b/second.txt" ] || fail "drop on the other window"
 echo "drag and drop ok"
+
+# The clipboard with another program: files copied (and cut) here are read
+# by xclip as x-special/gnome-copied-files, text/uri-list and text; a URI
+# list another program offers (only text/uri-list) is pasted here.
+if command -v xclip >/dev/null; then
+  mkdir -p "$SB/clip/alpha" "$SB/src"
+  echo doc > "$SB/clip/doc one.txt"; echo pasted > "$SB/src/from other.txt"
+  NIRUFM_PLACES=1 "$BIN" "$SB/clip" 2>"$SB/clip.err" &
+  K=$!
+  PIDS="$PIDS $K"
+  sleep 1.2
+  WK=$(xdotool search --pid "$K" | head -1)
+  xdotool windowmove "$WK" 0 0; xdotool windowfocus --sync "$WK"; sleep 0.3
+  k Right ctrl+c
+  got=$(xclip -selection clipboard -o -t TARGETS | tr '\n' ' ')
+  [ "$got" = "TARGETS x-special/gnome-copied-files text/uri-list UTF8_STRING STRING " ] || fail "clipboard targets: $got"
+  uri="file://$SB/clip/doc%20one.txt"
+  got=$(xclip -selection clipboard -o -t x-special/gnome-copied-files)
+  [ "$got" = "$(printf 'copy\n%s' "$uri")" ] || fail "gnome-copied-files: $got"
+  got=$(xclip -selection clipboard -o -t text/uri-list | od -An -c | tr -s ' ')
+  [ "$got" = "$(printf '%s\r\n' "$uri" | od -An -c | tr -s ' ')" ] || fail "uri-list: $got"
+  got=$(xclip -selection clipboard -o -t UTF8_STRING)
+  [ "$got" = "$SB/clip/doc one.txt" ] || fail "paths as text: $got"
+  k ctrl+x
+  got=$(xclip -selection clipboard -o -t x-special/gnome-copied-files)
+  [ "$got" = "$(printf 'cut\n%s' "$uri")" ] || fail "cut: $got"
+  printf 'file://%s\r\n' "$SB/src/from%20other.txt" | xclip -quiet -selection clipboard -t text/uri-list -i >/dev/null 2>&1 &
+  X=$!
+  PIDS="$PIDS $X"
+  sleep 0.5
+  k ctrl+v
+  sleep 0.6
+  [ "$(cat "$SB/clip/from other.txt" 2>/dev/null)" = pasted ] && [ -f "$SB/src/from other.txt" ] || fail "paste of a URI list from xclip: $(ls "$SB/clip")"
+  kill "$X" "$K" 2>/dev/null || true
+  wait "$K" 2>/dev/null || true
+  echo "clipboard with xclip ok"
+else
+  echo "clipboard with xclip skipped (no xclip)"
+fi
 
 # Selecting with the mouse: a band from blank space over three files.
 mkdir -p "$SB/c/deep"

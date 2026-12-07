@@ -242,7 +242,7 @@ pub fn bookmarks() -> Vec<Bookmark> {
 
 /// Add a folder to the bookmarks (once).
 pub fn add_bookmark(path: &Path) -> std::io::Result<bool> {
-    let uri = crate::x::file_uri(path);
+    let uri = nirukit::clip::file_uri(path);
     let file = bookmarks_file();
     let text = std::fs::read_to_string(&file).unwrap_or_default();
     if text

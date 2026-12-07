@@ -1031,21 +1031,9 @@ fn encode_path(p: &Path) -> String {
 
 pub fn decode_path(s: &str) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    PathBuf::from(std::ffi::OsString::from_vec(out))
+    PathBuf::from(std::ffi::OsString::from_vec(nirukit::clip::percent_decode(
+        s.as_bytes(),
+    )))
 }
 
 /// Move `p` to the trash. Returns (file in trash, info file, original).

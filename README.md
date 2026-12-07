@@ -146,7 +146,7 @@ Press F1 in the window for every key. The most used:
 
 ```sh
 cargo build --release
-sh tests/xvfb.sh target/release/nirufm   # end-to-end test in a private Xvfb
+sh tests/xvfb.sh target/release/nirufm [DISPLAY]   # end-to-end test in a private Xvfb
 ```
 
 Needs Rust 1.82 or later. At run time: an X server, fontconfig (`fc-match`),

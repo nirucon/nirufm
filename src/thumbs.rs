@@ -127,7 +127,7 @@ impl Thumbs {
 }
 
 fn make(r: &Request, t: &HashMap<String, Thumbnailer>) -> Option<Image> {
-    let uri = crate::x::file_uri(&r.path);
+    let uri = nirukit::clip::file_uri(&r.path);
     let (flavour, px) = if r.size > 128 {
         ("large", 256)
     } else {
