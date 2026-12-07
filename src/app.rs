@@ -2124,6 +2124,17 @@ impl App {
                 let p = self.tab().path.clone();
                 open_terminal(&p);
             }
+            K::NextTab if (sym == 0xff55 || sym == 0xff56) && n > 0 => {
+                // Ctrl+PgUp and Ctrl+PgDn page in a folder with files, as
+                // they always did; in an empty one they switch tabs.
+                let p = self.page();
+                let to = if sym == 0xff55 {
+                    cur.saturating_sub(p)
+                } else {
+                    (cur + p).min(n - 1)
+                };
+                self.set_cursor(to, shift, false)
+            }
             K::NextTab => {
                 // Ctrl+Tab and Ctrl+PgDn on, Ctrl+Shift+Tab and Ctrl+PgUp back.
                 let k = self.tabs.len();
@@ -6295,17 +6306,19 @@ impl App {
     /// count; the help, quitting and Ctrl+W are its own.
     fn gallery_key(&mut self, k: &KeyEv) {
         match crate::keys::lookup(&self.gallery_keys, k) {
-            None => {}
             Some(G::Help) => {
                 self.help = true;
                 self.dirty = true;
             }
             Some(G::Quit) => self.quit = true,
-            Some(G::Back) if k.ctrl => {
+            Some(G::Back) if k.ctrl && keysym_char(k.base) == Some('w') => {
                 self.close_gallery();
                 self.dirty = true;
             }
-            Some(_) => self.gallery_act(k.sym, k.ctrl),
+            // Every other key does what it always did: the gallery reads
+            // the keysym and ignores Ctrl, Shift and Alt (Ctrl+F is f, full
+            // screen), except Ctrl+C.
+            _ => self.gallery_act(k.sym, k.ctrl),
         }
     }
 

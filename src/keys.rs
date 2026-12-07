@@ -93,7 +93,11 @@ pub fn main() -> Keymap<K> {
             K::Zoom,
             "zoom (also Ctrl+wheel)",
         )
-        .bind("Space, ~Shift+Space", K::Preview, "preview")
+        .bind(
+            "Space, ~Shift+Space, ~Alt+Space, ~Alt+Shift+Space",
+            K::Preview,
+            "preview",
+        )
         .bind("Ctrl+G", K::Gallery, "gallery")
         .bind(
             "~Up, ~Down, ~Left, ~Right, ~Shift+Up, ~Shift+Down, ~Shift+Left, ~Shift+Right",
@@ -197,32 +201,45 @@ pub const NOTES: &[(&str, &str, &str)] = &[
     ("FILES", "hold over a folder", "opens it while dragging"),
 ];
 
-/// The table's answer, then the leniency NIRUFM always had: with Ctrl or
-/// Alt held a key also counts without Shift (Ctrl+Shift+T is Ctrl+T), and
-/// a named key (an arrow, Delete, F2) also counts without Ctrl and Alt,
-/// then without Shift.
+/// The table's answer, then the leniency NIRUFM always had, so every key
+/// that did something before still does: with Ctrl a key also counts
+/// without Shift and without Alt (Ctrl+Shift+T and Ctrl+Alt+T are Ctrl+T),
+/// with Alt also without Shift (Alt+Shift+S is Alt+S), and a named key (an
+/// arrow, Delete, F2, Enter) also counts with fewer modifiers: without
+/// Shift, then without Ctrl, then without Alt (Ctrl+Down moves like Down,
+/// Ctrl+Alt+Enter is Alt+Enter, Ctrl+Shift+Delete is Shift+Delete).
 pub fn lookup<A: Copy + PartialEq>(map: &Keymap<A>, k: &KeyEv) -> Option<A> {
     if let Some(a) = map.lookup(k) {
         return Some(a);
     }
-    if (k.ctrl || k.alt) && k.shift {
+    let with = |ctrl: bool, shift: bool, alt: bool| {
         let mut l = k.clone();
-        l.shift = false;
-        if let Some(a) = map.lookup(&l) {
-            return Some(a);
-        }
+        l.ctrl = ctrl;
+        l.shift = shift;
+        l.alt = alt;
+        l
+    };
+    // (keep Ctrl, keep Shift, keep Alt), most specific first.
+    let mut tries: Vec<(bool, bool, bool)> = Vec::new();
+    if k.ctrl || k.alt {
+        tries.push((k.ctrl, false, k.alt));
     }
-    if k.ch.is_none() && (k.ctrl || k.alt || k.shift) {
-        let mut l = k.clone();
-        l.ctrl = false;
-        l.alt = false;
-        if let Some(a) = map.lookup(&l) {
-            return Some(a);
-        }
-        l.shift = false;
-        return map.lookup(&l);
+    if k.ctrl && k.alt {
+        tries.push((true, k.shift, false));
+        tries.push((true, false, false));
     }
-    None
+    if k.ch.is_none() {
+        for (c, a) in [(false, k.alt), (false, false)] {
+            tries.push((c, k.shift, a));
+            tries.push((c, false, a));
+        }
+        tries.push((k.ctrl, k.shift, false));
+        tries.push((k.ctrl, false, false));
+    }
+    tries
+        .into_iter()
+        .filter(|&(c, s, a)| (c, s, a) != (k.ctrl, k.shift, k.alt))
+        .find_map(|(c, s, a)| map.lookup(&with(c, s, a)))
 }
 
 /// The overlay's sections: (heading, rows of keys and what they do), the
@@ -350,6 +367,51 @@ mod tests {
             Some(G::Turn)
         );
         assert_eq!(lookup(&g, &ev(0xffc8, false, false, false)), Some(G::Full));
+    }
+
+    #[test]
+    fn keys_that_worked_before_still_work() {
+        let m = main();
+        // Ctrl+Alt+letter was Ctrl+letter; Ctrl+Alt+N stays a new file.
+        assert_eq!(
+            lookup(&m, &ev('t' as u32, true, false, true)),
+            Some(K::NewTab)
+        );
+        assert_eq!(
+            lookup(&m, &ev('n' as u32, true, false, true)),
+            Some(K::NewFile)
+        );
+        assert_eq!(
+            lookup(&m, &ev('N' as u32, true, true, true)),
+            Some(K::NewFile)
+        );
+        // Alt+Shift+S is Alt+S; Alt+Space previews.
+        assert_eq!(
+            lookup(&m, &ev('S' as u32, false, true, true)),
+            Some(K::FolderSize)
+        );
+        assert_eq!(lookup(&m, &ev(0x20, false, false, true)), Some(K::Preview));
+        // Named keys with more modifiers: Ctrl+Alt+Enter is properties,
+        // Ctrl+Alt+Left goes back, Ctrl+Shift+Delete deletes for good,
+        // Alt+Shift+Delete too, Ctrl+Shift+F3 compares, Ctrl+Shift+Left
+        // extends the selection.
+        assert_eq!(lookup(&m, &ev(0xff0d, true, false, true)), Some(K::Props));
+        assert_eq!(
+            lookup(&m, &ev(0xff51, true, false, true)),
+            Some(K::BackForward)
+        );
+        assert_eq!(lookup(&m, &ev(0xffff, true, true, false)), Some(K::Delete));
+        assert_eq!(lookup(&m, &ev(0xffff, false, true, true)), Some(K::Delete));
+        assert_eq!(lookup(&m, &ev(0xffc0, true, true, false)), Some(K::Compare));
+        assert_eq!(lookup(&m, &ev(0xff51, true, true, false)), Some(K::Move));
+        // Ctrl+PgDn is still found (the handler pages when there are files).
+        assert_eq!(
+            lookup(&m, &ev(0xff56, true, false, false)),
+            Some(K::NextTab)
+        );
+        assert_eq!(lookup(&m, &ev(0xff56, true, true, false)), Some(K::NextTab));
+        // Plain Alt+letters stay unbound, as before.
+        assert_eq!(lookup(&m, &ev('t' as u32, false, false, true)), None);
     }
 
     #[test]

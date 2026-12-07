@@ -12,14 +12,16 @@ The suite's key standard and look (NIRUKIT 0.6.0, NIRUX roadmap phase 5).
   still types). The sheet now also shows `?`, Esc, `/`, Ctrl+A, F5 or
   Ctrl+R and the full screen and back keys of the gallery, and it opens
   over the gallery too.
-- Every key works as before, with the leniency NIRUFM always had (Ctrl+Shift+T
-  is Ctrl+T, Ctrl+Down moves like Down). Changes: Ctrl+PgDn and Ctrl+PgUp
-  now switch tabs in a folder with files too (before they moved the cursor
-  there and switched tabs only in an empty folder); in the gallery Ctrl+Q
-  quits and Ctrl+W closes the gallery (before both acted as the plain
-  letter: closing it and setting the wallpaper), and other Ctrl+letter keys
-  there do nothing. `/` keeps its NIRUFM meaning (type a path); Ctrl+F is
-  the find key of the standard. Ctrl+W keeps closing the tab.
+- Every key works as before, with the leniency NIRUFM always had
+  (Ctrl+Shift+T and Ctrl+Alt+T are Ctrl+T, Ctrl+Down moves like Down,
+  Ctrl+Alt+Enter is Alt+Enter); Ctrl+PgDn and Ctrl+PgUp still page in a
+  folder with files and switch tabs in an empty one, and in the gallery
+  every key still reads as before (Ctrl, Shift and Alt are ignored there).
+  The only changes are the standard's: in the gallery Ctrl+Q quits and
+  Ctrl+W closes the gallery (before they acted as the plain letter:
+  closing it and setting the wallpaper), and Shift+Tab also goes to the
+  other pane. `/` keeps its NIRUFM meaning (type a path); Ctrl+F is the
+  find key of the standard. Ctrl+W keeps closing the tab.
 - A keyboard layout change (MappingNotify) is followed at once: keys are
   read with the new layout without a restart.
 - HiDPI: the whole window scales by `NIRU_UI_SCALE`, `ui_scale` in
