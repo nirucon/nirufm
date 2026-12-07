@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (p5-kit)
+## 0.10.0 (2026-12-07)
 
 The suite's key standard and look (NIRUKIT 0.6.0, NIRUX roadmap phase 5).
 
