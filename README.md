@@ -117,7 +117,7 @@ Measured on the same machine in the same X server (Debian 13). A folder of
   (when `niruprodrive` is installed: send the files or copy a public link)
   and a new mail with the files attached (`xdg-email`, or Thunderbird).
   Each entry shows only when its program is there.
-- Also a sound when a long copy ends, and the key sheet on F1.
+- Also a sound when a long copy ends, and the key sheet on F1 or `?`.
 
 ## Using it
 
@@ -125,7 +125,11 @@ Measured on the same machine in the same X server (Debian 13). A folder of
 nirufm [FOLDER]
 ```
 
-Press F1 in the window for every key. The most used:
+Press F1 or `?` in the window for every key (the sheet is drawn from the
+same table the keys are read from). NIRUFM follows the suite's key
+standard: `?`/F1 the keys, Esc closes the top layer, Ctrl+Q quits, Ctrl+W
+closes the tab (the window with the last one), Ctrl+F finds; `/` keeps
+its NIRUFM meaning (type a path from the root). The most used:
 
 | Keys | |
 |---|---|
@@ -141,6 +145,7 @@ Press F1 in the window for every key. The most used:
 | Ctrl+T, F3 | new tab, two panes |
 | Shift+F3, F6 | compare the panes, copy to the other pane |
 | Ctrl+1 to Ctrl+4, Ctrl+wheel | views, zoom |
+| F1 or ?, Ctrl+W, Ctrl+Q | the keys, close the tab, quit |
 
 ## Building
 
@@ -149,7 +154,9 @@ cargo build --release
 sh tests/xvfb.sh target/release/nirufm [DISPLAY]   # end-to-end test in a private Xvfb
 ```
 
-Needs Rust 1.82 or later. At run time: an X server, fontconfig (`fc-match`),
+Needs Rust 1.82 or later. On a HiDPI screen it scales itself by
+`NIRU_UI_SCALE`, `ui_scale` in `~/.config/niruwm/appearance.toml` or
+`Xft.dpi`, like the rest of the suite. At run time: an X server, fontconfig (`fc-match`),
 the shared MIME database and an icon theme for the types the NIRUX set does
 not draw. Optional: gdk-pixbuf and
 ffmpegthumbnailer (thumbnails), poppler-utils (PDF preview), udisks2 (drives),

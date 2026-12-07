@@ -11,6 +11,7 @@ mod edit;
 mod exif;
 mod filter;
 mod icons;
+mod keys;
 mod logo;
 mod mime;
 mod nextcloud;

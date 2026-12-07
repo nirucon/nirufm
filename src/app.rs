@@ -5,11 +5,14 @@ use crate::canvas::{Canvas, Rect, Shrink};
 use crate::dir::{self, Entry, SortKey};
 use crate::edit::Key as EditKey;
 use crate::icons::Icons;
+use crate::keys::{G, K};
 use crate::mime::Mime;
 use crate::places::{self, Place};
 use crate::text::{NameWrap, Size, Text};
 use crate::theme::{self, blend, Palette};
 use nirukit::clip::{self, Received, Recv};
+use nirukit::keys::Keymap;
+use nirukit::shell::KeyEv;
 use nirukit::x::{Ext, Kind, Res, Spec, X};
 use nirukit::xdnd::{self, DropEv, Over, Released, SourceEv};
 use std::path::{Path, PathBuf};
@@ -290,6 +293,9 @@ pub struct App {
     share_hosts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     menu_hosts: Vec<String>,
     help: bool,
+    /// The keys of the file view and of the gallery (`crate::keys`).
+    keys: Keymap<K>,
+    gallery_keys: Keymap<G>,
     job_started: Option<Instant>,
     nc_status: std::collections::HashMap<PathBuf, u8>,
     nc_tx: std::sync::mpsc::Sender<(PathBuf, u8)>,
@@ -568,18 +574,31 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 impl App {
     pub fn new(start: PathBuf, started: Instant) -> Res<Self> {
         let base = theme::config_home();
+        // One connection; the HiDPI scale (NIRU_UI_SCALE, ui_scale,
+        // Xft.dpi) is known before the window's size is.
+        let (conn, screen) = x11rb::connect(None)?;
+        let ui = nirukit::look::detect_scale(&conn, screen);
         let font_px = theme::configured_font_size(&base).unwrap_or(15.0);
+        let font_px = if ui == 1.0 {
+            font_px
+        } else {
+            (font_px * ui).round()
+        };
         let text = Text::new(theme::configured_font_path(&base).as_deref())?;
         let s = (font_px / 15.0).clamp(0.6, 3.0);
         let m = metrics(&text, font_px, s, ZOOM_DEFAULT);
-        let mut x = X::open(&Spec {
-            pos: (0, 0),
-            size: ((1120.0 * s) as u16, (720.0 * s) as u16),
-            min: (1, 1),
-            title: "NIRUFM",
-            class: "nirufm\0NIRUFM",
-            kind: Kind::Normal,
-        })?;
+        let mut x = X::open_with(
+            conn,
+            screen,
+            &Spec {
+                pos: (0, 0),
+                size: ((1120.0 * s) as u16, (720.0 * s) as u16),
+                min: (1, 1),
+                title: "NIRUFM",
+                class: "nirufm\0NIRUFM",
+                kind: Kind::Normal,
+            },
+        )?;
         // Files can be dropped on the window (XDND version 5).
         let ext = x.ext();
         x.set_xdnd_aware(x.win)?;
@@ -724,6 +743,8 @@ impl App {
             share_hosts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             menu_hosts: Vec::new(),
             help: false,
+            keys: crate::keys::main(),
+            gallery_keys: crate::keys::gallery(),
             job_started: None,
             nc_status: std::collections::HashMap::new(),
             nc_tx,
@@ -1621,6 +1642,8 @@ impl App {
                 self.button(e.detail, e.event_x as i32, e.event_y as i32, e.state)
             }
             Event::KeyPress(e) => self.key(e.detail, e.state),
+            // The keyboard layout changed: read the keys again.
+            Event::MappingNotify(_) => self.x.reload_keymap(),
             _ => {}
         }
         Ok(())
@@ -1889,8 +1912,15 @@ impl App {
         if self.ask.is_some() {
             return self.ask_key(sym);
         }
+        let k = self.key_ev(code, state, sym);
         if self.gallery.is_some() {
-            return self.gallery_key(sym, ctrl);
+            if self.help {
+                // The keys over the gallery: any key closes them.
+                self.help = false;
+                self.dirty = true;
+                return;
+            }
+            return self.gallery_key(&k);
         }
         if sym == 0xff1b && self.band.is_some() {
             return self.band_cancel();
@@ -1961,19 +1991,59 @@ impl App {
         if self.path_edit.is_some() {
             return self.path_key(sym, ctrl, shift);
         }
+        // The table says what the key is (crate::keys); a key it does not
+        // know, or one that declines (a "?" into a filter that has begun),
+        // types into the filter.
+        let handled = crate::keys::lookup(&self.keys, &k).is_some_and(|a| self.main_key(a, &k));
+        if !handled && !ctrl && !alt {
+            if let Some(c) = keysym_char(sym).filter(|c| !c.is_control()) {
+                self.type_filter(c);
+            }
+        }
+    }
+
+    /// The key event the tables read: Super is left out (NIRUFM never
+    /// looked at it), the keypad's plus and minus type + and -.
+    fn key_ev(&self, code: u8, state: KeyButMask, sym: u32) -> KeyEv {
+        KeyEv {
+            sym,
+            ctrl: state.contains(KeyButMask::CONTROL),
+            shift: state.contains(KeyButMask::SHIFT),
+            alt: state.contains(KeyButMask::MOD1),
+            logo: false,
+            base: self.x.keysym(code, KeyButMask::default()),
+            ch: match sym {
+                0xffab => Some('+'),
+                0xffad => Some('-'),
+                s => keysym_char(s),
+            },
+        }
+    }
+
+    /// A key of the file view; false when it is to be typed instead.
+    fn main_key(&mut self, a: K, k: &KeyEv) -> bool {
+        let (sym, shift) = (k.sym, k.shift);
         let t = self.tab();
         let (cur, n) = (t.cursor, t.shown.len());
+        let filtering = !t.filter.is_empty();
         let cols = if self.view != View::List {
             self.cols.max(1) as usize
         } else {
             1
         };
-        // keysyms: X11/keysymdef.h
-        match sym {
-            0xff1b => {
+        let base = keysym_char(k.base).map(|c| c.to_ascii_lowercase());
+        match a {
+            K::Help => {
+                if filtering && k.ch == Some('?') {
+                    return false;
+                }
+                self.help = !self.help;
+                self.dirty = true;
+            }
+            K::Escape => {
                 // Escape: clear the filter, cancel a running job, else
                 // clear the selection.
-                if !self.tab().filter.is_empty() {
+                if filtering {
                     self.set_filter(String::new());
                 } else if self.running.is_some() {
                     // The job running now, the first sent of those left.
@@ -1985,140 +2055,118 @@ impl App {
                     self.clear_selection();
                 }
             }
-            0xffff => {
+            K::Trash | K::Delete => {
                 // Delete; Shift+Delete deletes permanently after asking.
-                if shift || self.in_trash() {
+                if a == K::Delete || self.in_trash() {
                     self.act(Act::Delete);
                 } else {
                     self.act(Act::Trash);
                 }
             }
-            0xffbf => self.act(Act::Rename),           // F2
-            0xffc0 if shift => self.act(Act::Compare), // Shift+F3
-            0xffc0 => self.toggle_split(),             // F3
-            0xffc3 => self.act(Act::CopyAcross),       // F6
-            0x73 | 0x53 if alt && !ctrl => self.act(Act::FolderSize), // Alt+S
-            0xffbe => {
-                // F1: the keys
-                self.help = !self.help;
-                self.dirty = true;
-            }
-            0xff09 if !ctrl && self.split.is_some() => {
-                if let Some((other, _)) = self.other_pane() {
+            K::Rename => self.act(Act::Rename),
+            K::Compare => self.act(Act::Compare),
+            K::Split => self.toggle_split(),
+            K::CopyAcross => self.act(Act::CopyAcross),
+            K::FolderSize => self.act(Act::FolderSize),
+            K::OtherPane => {
+                if let Some((other, _)) = self.split.and_then(|_| self.other_pane()) {
                     self.focus_pane(other);
                 }
             }
-            0x20 if !ctrl
-                && (self.tab().filter.is_empty()
-                    || self.typed_at.elapsed() > Duration::from_millis(900)) =>
-            {
+            K::Preview => {
+                if filtering && self.typed_at.elapsed() <= Duration::from_millis(900) {
+                    return false;
+                }
                 self.toggle_preview()
             }
-            0xff67 => {
+            K::Menu => {
                 // Menu key: the context menu at the cursor.
-                let c = self.tab().cursor;
-                let r = self.item_rect(c);
-                let any = !self.tab().shown.is_empty();
-                self.open_menu(r.x + r.w / 2, r.y + r.h / 2, any);
+                let r = self.item_rect(cur);
+                self.open_menu(r.x + r.w / 2, r.y + r.h / 2, n > 0);
             }
-            0x6e | 0x4e if ctrl && alt => self.act(Act::NewFile), // Ctrl+Alt+N
-            0xff0d | 0xff8d => {
-                if alt {
-                    return self.open_props();
-                }
-                self.open_selection();
-            }
-            0xff08 if !self.tab().filter.is_empty() => {
+            K::NewFile => self.act(Act::NewFile),
+            K::Open => self.open_selection(),
+            K::Props => self.open_props(),
+            K::Parent if sym == 0xff08 && filtering => {
                 // BackSpace takes back the last letter of the filter.
                 let mut f = self.tab().filter.clone();
                 f.pop();
                 self.set_filter(f);
             }
-            0xff08 => self.up(),             // BackSpace
-            0xff52 if alt => self.up(),      // Alt+Up
-            0xff51 if alt => self.back(),    // Alt+Left
-            0xff53 if alt => self.forward(), // Alt+Right
-            0xff51 if n > 0 => self.set_cursor(cur.saturating_sub(1), shift, false),
-            0xff53 if n > 0 => self.set_cursor((cur + 1).min(n - 1), shift, false),
-            0xff52 if n > 0 => self.set_cursor(cur.saturating_sub(cols), shift, false),
-            0xff54 if n > 0 => self.set_cursor((cur + cols).min(n - 1), shift, false),
-            0xff55 if n > 0 => {
-                let p = self.page();
-                self.set_cursor(cur.saturating_sub(p), shift, false)
-            }
-            0xff56 if n > 0 => {
-                let p = self.page();
-                self.set_cursor((cur + p).min(n - 1), shift, false)
-            }
-            0xff50 if n > 0 => self.set_cursor(0, shift, false),
-            0xff57 if n > 0 => self.set_cursor(n - 1, shift, false),
-            0xffc2 => {
-                // F5
+            K::Parent => self.up(),
+            K::BackForward if sym == 0xff51 => self.back(),
+            K::BackForward => self.forward(),
+            K::Move if n > 0 => match sym {
+                0xff51 => self.set_cursor(cur.saturating_sub(1), shift, false),
+                0xff53 => self.set_cursor((cur + 1).min(n - 1), shift, false),
+                0xff52 => self.set_cursor(cur.saturating_sub(cols), shift, false),
+                _ => self.set_cursor((cur + cols).min(n - 1), shift, false),
+            },
+            K::Page if n > 0 => match sym {
+                0xff55 => {
+                    let p = self.page();
+                    self.set_cursor(cur.saturating_sub(p), shift, false)
+                }
+                0xff56 => {
+                    let p = self.page();
+                    self.set_cursor((cur + p).min(n - 1), shift, false)
+                }
+                0xff50 => self.set_cursor(0, shift, false),
+                _ => self.set_cursor(n - 1, shift, false),
+            },
+            K::Move | K::Page => {}
+            K::Reload => {
                 let a = self.active;
                 self.load_tab(a, false);
             }
-            0xffc1 => {
+            K::Terminal => {
                 // F4: a terminal here
                 let p = self.tab().path.clone();
                 open_terminal(&p);
             }
-            0xff09 | 0xfe20 if ctrl => {
-                // Ctrl+Tab, Ctrl+Shift+Tab
+            K::NextTab => {
+                // Ctrl+Tab and Ctrl+PgDn on, Ctrl+Shift+Tab and Ctrl+PgUp back.
                 let k = self.tabs.len();
-                let i = if shift {
+                let back = if sym == 0xff09 || sym == 0xfe20 {
+                    shift
+                } else {
+                    sym == 0xff55
+                };
+                let i = if back {
                     (self.active + k - 1) % k
                 } else {
                     (self.active + 1) % k
                 };
                 self.switch(i);
             }
-            _ if ctrl => self.ctrl_key(sym, shift),
-            _ => {
-                if let Some(c) = keysym_char(sym) {
-                    if c == '/' && self.tab().filter.is_empty() && !alt {
-                        // No name holds "/": it starts typing a path.
-                        self.path_edit = Some(crate::edit::LineEdit::new("/"));
-                        self.dirty = true;
-                    } else if !c.is_control() && !alt {
-                        self.type_filter(c);
-                    }
-                }
-            }
-        }
-    }
-
-    fn ctrl_key(&mut self, sym: u32, shift: bool) {
-        match sym | 0x20 {
-            0x74 => {
-                // t
+            K::NewTab => {
                 let p = self.tab().path.clone();
                 self.new_tab(p);
             }
-            0x77 => {
-                // w
+            K::CloseTab => {
                 let a = self.active;
                 self.close_tab(a);
             }
-            0x71 => self.quit = true,              // q
-            0x63 if !shift => self.act(Act::Copy), // c
-            0x63 => self.act(Act::CopyPath),       // Ctrl+Shift+C: the paths
-            0x78 => self.act(Act::Cut),            // x
-            0x76 => self.act(Act::Paste),          // v
-            0x7a if shift => self.redo_last(),     // Ctrl+Shift+Z
-            0x7a => self.undo_last(),              // z
-            0x79 => self.redo_last(),              // y
-            0x6b => self.act(Act::Connect),        // k
-            0x67 => self.open_gallery(None),       // g
-            0x66 => {
-                // f: search below this folder
+            K::Quit => self.quit = true,
+            K::Clip => match base {
+                Some('x') => self.act(Act::Cut),
+                Some('v') => self.act(Act::Paste),
+                _ => self.act(Act::Copy),
+            },
+            K::CopyPath => self.act(Act::CopyPath), // Ctrl+Shift+C: the paths
+            K::Undo => self.undo_last(),
+            K::Redo => self.redo_last(),
+            K::Connect => self.act(Act::Connect),
+            K::Gallery => self.open_gallery(None),
+            K::Search => {
+                // Search below this folder.
                 let q = self.tab().search.clone().unwrap_or_default();
                 let q = if q == RECENT { String::new() } else { q };
                 self.search_edit = Some(crate::edit::LineEdit::selecting(&q, 0, q.len()));
                 self.dirty = true;
             }
-            0x64 => self.act(Act::Bookmark), // d
-            0x68 => {
-                // h
+            K::Bookmark => self.act(Act::Bookmark),
+            K::Hidden => {
                 self.hidden = !self.hidden;
                 let a = self.active;
                 self.load_tab(a, false);
@@ -2128,39 +2176,35 @@ impl App {
                     "Hidden files hidden".into()
                 });
             }
-            0x61 => self.select_all(), // a
-            0x6c => {
-                // l
+            K::SelectAll => self.select_all(),
+            K::PathEdit => {
                 // All selected: typing replaces it, End or a click edits it.
                 let path = places::pretty(&self.tab().path);
                 self.path_edit = Some(crate::edit::LineEdit::selecting(&path, 0, path.len()));
                 self.dirty = true;
             }
-            0x72 => {
-                // r
-                let a = self.active;
-                self.load_tab(a, false);
+            K::PathRoot => {
+                if filtering {
+                    return false;
+                }
+                // No name holds "/": it starts typing a path.
+                self.path_edit = Some(crate::edit::LineEdit::new("/"));
+                self.dirty = true;
             }
-            0x6e if shift => self.act(Act::NewFolder),
-            _ => match sym {
-                0x2b | 0x3d | 0xffab => self.set_zoom(self.zoom + 1), // + = KP_Add
-                0x2d | 0xffad => self.set_zoom(self.zoom.saturating_sub(1)), // - KP_Subtract
-                0x30 => self.set_zoom(ZOOM_DEFAULT),
-                0x31 => self.set_view(View::Icons),   // 1
-                0x32 => self.set_view(View::Thumbs),  // 2
-                0x33 => self.set_view(View::Compact), // 3
-                0x34 => self.set_view(View::List),    // 4
-                0xff56 => {
-                    let k = self.tabs.len();
-                    self.switch((self.active + 1) % k)
-                }
-                0xff55 => {
-                    let k = self.tabs.len();
-                    self.switch((self.active + k - 1) % k)
-                }
-                _ => {}
+            K::NewFolder => self.act(Act::NewFolder),
+            K::Zoom => match k.ch.or(base) {
+                Some('-') => self.set_zoom(self.zoom.saturating_sub(1)),
+                Some('0') => self.set_zoom(ZOOM_DEFAULT),
+                _ => self.set_zoom(self.zoom + 1),
+            },
+            K::View => match base.or(k.ch) {
+                Some('2') => self.set_view(View::Thumbs),
+                Some('3') => self.set_view(View::Compact),
+                Some('4') => self.set_view(View::List),
+                _ => self.set_view(View::Icons),
             },
         }
+        true
     }
 
     fn set_view(&mut self, v: View) {
@@ -2389,6 +2433,7 @@ impl App {
         if self.gallery.is_some() {
             self.draw_gallery();
             self.draw_ask();
+            self.draw_help();
             return;
         }
         self.draw_preview();
@@ -6246,7 +6291,25 @@ impl App {
         self.dirty = true;
     }
 
-    fn gallery_key(&mut self, sym: u32, ctrl: bool) {
+    /// A key in the gallery: the table (crate::keys) says which keys
+    /// count; the help, quitting and Ctrl+W are its own.
+    fn gallery_key(&mut self, k: &KeyEv) {
+        match crate::keys::lookup(&self.gallery_keys, k) {
+            None => {}
+            Some(G::Help) => {
+                self.help = true;
+                self.dirty = true;
+            }
+            Some(G::Quit) => self.quit = true,
+            Some(G::Back) if k.ctrl => {
+                self.close_gallery();
+                self.dirty = true;
+            }
+            Some(_) => self.gallery_act(k.sym, k.ctrl),
+        }
+    }
+
+    fn gallery_act(&mut self, sym: u32, ctrl: bool) {
         let Some(g) = self.gallery.as_mut() else {
             return;
         };
@@ -8045,84 +8108,17 @@ impl App {
         }
         let p = self.p;
         let (font, small, pad) = (self.m.font, self.m.small, self.m.pad);
-        let groups: [(&str, &[(&str, &str)]); 4] = [
-            (
-                "BROWSE",
-                &[
-                    ("Enter", "open"),
-                    ("Backspace", "parent folder"),
-                    ("Alt+Left/Right", "back, forward"),
-                    ("Ctrl+L", "type a path"),
-                    ("Ctrl+F", "search below"),
-                    ("letters", "filter the names (Esc: all)"),
-                    ("Ctrl+H", "hidden files"),
-                    ("Ctrl+1-4", "icons, thumbnails, compact, list"),
-                    ("Ctrl+wheel, Ctrl +/-", "zoom"),
-                    ("Space", "preview"),
-                    ("Ctrl+G", "gallery"),
-                ],
-            ),
-            (
-                "FILES",
-                &[
-                    ("Ctrl+C, Ctrl+X, Ctrl+V", "copy, cut, paste"),
-                    ("Ctrl+Shift+C", "copy the path"),
-                    ("Delete", "to the trash"),
-                    ("Shift+Delete", "delete for good"),
-                    ("Ctrl+Z", "undo"),
-                    ("Ctrl+Shift+Z, Ctrl+Y", "redo"),
-                    (
-                        "R, K, S, M, A",
-                        "name exists: replace, keep both, skip, merge, all",
-                    ),
-                    ("F2", "rename (several: pattern, regex, case)"),
-                    ("Ctrl+Shift+N", "new folder"),
-                    ("Ctrl+Alt+N", "new empty file (templates: menu)"),
-                    ("Alt+Enter, Alt+S", "properties, folder size"),
-                    ("Space, X (properties)", "flip a permission, executable"),
-                    ("C, S, Ctrl+C (properties)", "count size, SHA-256, copy it"),
-                    ("right-click", "menu: open with, pack, send to"),
-                    ("Open with…, Space", "choose a program, always use it"),
-                    ("drag on blank space", "select (Ctrl adds, Shift flips)"),
-                    ("drag files", "move (Ctrl copies, Shift moves)"),
-                    ("hold over a folder", "opens it while dragging"),
-                ],
-            ),
-            (
-                "WINDOW",
-                &[
-                    ("Ctrl+T, Ctrl+W", "new tab, close tab"),
-                    ("Ctrl+Tab", "next tab"),
-                    ("F3", "two panes"),
-                    ("Tab", "other pane"),
-                    ("Shift+F3", "compare the panes"),
-                    ("F6", "copy to the other pane"),
-                    ("F4", "terminal here"),
-                    ("F5", "reload"),
-                    ("Ctrl+D", "bookmark"),
-                    ("Ctrl+K", "connect to a server"),
-                    ("Ctrl+Q", "quit"),
-                ],
-            ),
-            (
-                "GALLERY",
-                &[
-                    ("Left, Right", "browse"),
-                    ("Space", "slideshow"),
-                    ("F", "full screen"),
-                    ("+, -, 0", "zoom"),
-                    ("R", "turn"),
-                    ("I", "info"),
-                    ("W", "wallpaper"),
-                    ("Delete", "trash"),
-                    ("Esc", "back"),
-                ],
-            ),
-        ];
+        // The rows come from the key tables (crate::keys), so the help
+        // and the bindings cannot drift apart.
+        let groups = crate::keys::help_sections();
         let col_w = (self.cv.tile.w - 6 * pad) / 2;
         let row = small.height + pad / 3;
-        let rows_l = groups[0].1.len() + groups[1].1.len() + 2;
-        let rows_r = groups[2].1.len() + groups[3].1.len() + 2;
+        let rows_of = |l: &[usize]| {
+            l.iter()
+                .map(|&i| groups.get(i).map_or(0, |g| g.1.len() + 1))
+                .sum::<usize>()
+        };
+        let (rows_l, rows_r) = (rows_of(&[0, 1]), rows_of(&[2, 3]));
         let h = (rows_l.max(rows_r) as i32) * row + 4 * pad + 2 * font.height + 2 * pad;
         let w = self.cv.tile.w - 4 * pad;
         let r = Rect::new(
@@ -8153,7 +8149,9 @@ impl App {
             let mut y = r.y + 3 * pad + 7 * lp;
             let x = r.x + 2 * pad + half * (col_w + pad);
             for gi in list {
-                let (title, keys) = groups[gi];
+                let Some((title, keys)) = groups.get(gi) else {
+                    continue;
+                };
                 self.text.draw(&mut self.cv, x, y, title, small, p.accent);
                 y += row;
                 for (k, d) in keys.iter() {

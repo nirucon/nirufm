@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased (p5-kit)
+
+The suite's key standard and look (NIRUKIT 0.6.0, NIRUX roadmap phase 5).
+
+- The keys are one table (`src/keys.rs`, `nirukit::keys::Keymap`) for the
+  file view and one for the gallery; the key handlers read them and the key
+  sheet is drawn from them, so the sheet and the bindings cannot drift
+  apart. The sheet keeps its look (two columns, the same headings).
+- `?` opens the key sheet as well as F1 (while a filter is being typed, `?`
+  still types). The sheet now also shows `?`, Esc, `/`, Ctrl+A, F5 or
+  Ctrl+R and the full screen and back keys of the gallery, and it opens
+  over the gallery too.
+- Every key works as before, with the leniency NIRUFM always had (Ctrl+Shift+T
+  is Ctrl+T, Ctrl+Down moves like Down). Changes: Ctrl+PgDn and Ctrl+PgUp
+  now switch tabs in a folder with files too (before they moved the cursor
+  there and switched tabs only in an empty folder); in the gallery Ctrl+Q
+  quits and Ctrl+W closes the gallery (before both acted as the plain
+  letter: closing it and setting the wallpaper), and other Ctrl+letter keys
+  there do nothing. `/` keeps its NIRUFM meaning (type a path); Ctrl+F is
+  the find key of the standard. Ctrl+W keeps closing the tab.
+- A keyboard layout change (MappingNotify) is followed at once: keys are
+  read with the new layout without a restart.
+- HiDPI: the whole window scales by `NIRU_UI_SCALE`, `ui_scale` in
+  `~/.config/niruwm/appearance.toml` or `Xft.dpi` (the suite's rule), on
+  top of NIRUWM's `font_size`. At scale 1 nothing changes.
+
 ## 0.9.0
 
 - Built on the NIRUKIT X layer: the window, presenting frames (MIT-SHM or
