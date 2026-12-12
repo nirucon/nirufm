@@ -34,6 +34,14 @@ Measured on the same machine in the same X server (Debian 13). A folder of
   icon theme's (Papirus) icon in grey. `icons = "theme"` in
   `~/.config/nirufm/config.toml` uses the icon theme alone, in its own
   colours.
+- **Nirufont:** the text is Nirufont Mono when it is installed (NIRUX
+  installs it), else JetBrains Mono or DejaVu Sans Mono. With Nirufont the
+  sidebar's places and the rows of the list and compact views use Nirufont
+  icons (folder-home, folder-downloads, trash, recent, the drives, file-pdf,
+  file-image, file-archive and the other file types) in the text's colours,
+  sharp at any scale; the icon and thumbnail views keep the larger NIRUX
+  icon art. Without Nirufont, or with `icons = "theme"`, every view uses the
+  pictures.
 - **Preview** with Space: pictures, the first page of a PDF, text.
 - **Thumbnails** through the freedesktop cache and the system's thumbnailers,
   shared with every other program.

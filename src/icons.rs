@@ -53,6 +53,11 @@ impl Icons {
         i
     }
 
+    /// Which icons draw files and places.
+    pub fn style(&self) -> Style {
+        self.style
+    }
+
     /// Follow a theme change: the set is recoloured, Papirus may switch
     /// between its dark and light variants.
     pub fn set_theme(&mut self, p: &crate::theme::Palette) {

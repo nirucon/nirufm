@@ -169,6 +169,9 @@ pub struct App {
     /// The tiles a frame is sent in (kept between frames).
     tiles: Vec<Rect>,
     text: Text,
+    /// The font draws Nirufont's icons (Nirufont is installed): the
+    /// sidebar and the list and compact views use them ([`crate::glyphs`]).
+    nirufont: bool,
     icons: Icons,
     mime: Mime,
     p: Palette,
@@ -584,7 +587,7 @@ impl App {
         } else {
             (font_px * ui).round()
         };
-        let text = Text::new(theme::configured_font_path(&base).as_deref())?;
+        let mut text = Text::new(theme::configured_font_path(&base).as_deref())?;
         let s = (font_px / 15.0).clamp(0.6, 3.0);
         let m = metrics(&text, font_px, s, ZOOM_DEFAULT);
         let mut x = X::open_with(
@@ -654,6 +657,7 @@ impl App {
             x,
             ext,
             tiles: Vec::new(),
+            nirufont: text.has(nirukit::icons::FOLDER) && text.has(nirukit::icons::FILE),
             text,
             p,
             theme: theme_name,
@@ -2510,13 +2514,28 @@ impl App {
             if pl.icon == "user-trash" && trash_has_files(&pl.path) {
                 names.insert(0, "user-trash-full".into());
             }
-            if let Some(img) = self.icons.get(&names, si) {
+            let glyph = self
+                .glyphs()
+                .then(|| crate::glyphs::for_icon_name(&names[0]))
+                .flatten();
+            let col = if here {
+                p.foreground
+            } else if !pl.mounted {
+                p.muted
+            } else {
+                blend(p.muted, p.foreground, 0.45)
+            };
+            if let Some(g) = glyph {
+                let g = if here { nirukit::icons::solid(g) } else { g };
+                let c = if here { p.accent } else { col };
+                self.draw_glyph(g, Rect::new(pad * 2, y, si, row), c);
+            } else if let Some(img) = self.icons.get(&names, si) {
                 self.cv.image(pad * 2, y + (row - img.h) / 2, &img, 255);
             }
             let tx = pad * 3 + si;
             let eject = (pl.dev.is_some() || (pl.uri.is_some() && !pl.bookmark)) && pl.mounted;
             let ew = if eject {
-                self.text.width("⏏", font) + pad
+                self.text.width(&self.eject_glyph(), font) + pad
             } else {
                 0
             };
@@ -2542,20 +2561,14 @@ impl App {
                 continue;
             }
             let label = self.text.ellipsize(&pl.label, font, sw - tx - pad - ew);
-            let col = if here {
-                p.foreground
-            } else if !pl.mounted {
-                p.muted
-            } else {
-                blend(p.muted, p.foreground, 0.45)
-            };
             if eject {
                 let ex = sw - pad - ew;
+                let glyph = self.eject_glyph();
                 self.text.draw(
                     &mut self.cv,
                     ex,
                     y + (row - font.height) / 2,
-                    "⏏",
+                    &glyph,
                     font,
                     p.muted,
                 );
@@ -2881,6 +2894,54 @@ impl App {
         );
     }
 
+    /// Nirufont icons in the sidebar and the small views: only with
+    /// Nirufont installed and the NIRUX icons (`icons = "theme"` keeps the
+    /// icon theme's pictures everywhere).
+    fn glyphs(&self) -> bool {
+        self.nirufont && self.icons.style() == crate::icons::Style::Nirux
+    }
+
+    /// The eject button: Nirufont's `eject` when the font has it, else ⏏.
+    fn eject_glyph(&self) -> String {
+        if self.nirufont {
+            nirukit::icons::EJECT.to_string()
+        } else {
+            "⏏".to_string()
+        }
+    }
+
+    /// The Nirufont icon of an entry in the list and compact views, when
+    /// they use them ([`App::glyphs`]).
+    fn glyph_for(&self, e: &Entry) -> Option<char> {
+        if !self.glyphs() {
+            return None;
+        }
+        if e.is_dir {
+            crate::glyphs::for_icon_name(folder_icon(&e.path))
+        } else {
+            Some(crate::glyphs::for_mime(&e.mime, e.executable()))
+        }
+    }
+
+    /// Draw a Nirufont icon with its ink centred in `r`, about as tall as
+    /// the small icons.
+    fn draw_glyph(&mut self, icon: char, r: Rect, colour: u32) {
+        let size = self.text.size((r.w.min(r.h) as f32 * 0.95).max(8.0));
+        let Some((x, y, w, h)) = self.text.glyph(icon, size).map(|g| (g.x, g.y, g.w, g.h)) else {
+            return;
+        };
+        let pen = r.x + r.w / 2 - (x + w / 2);
+        let baseline = r.y + r.h / 2 - (y + h / 2);
+        self.text.draw(
+            &mut self.cv,
+            pen,
+            baseline - size.ascent,
+            &icon.to_string(),
+            size,
+            colour,
+        );
+    }
+
     fn icon_for(&mut self, e: &Entry, size: i32) -> Option<std::rc::Rc<crate::canvas::Image>> {
         let names: Vec<String> = if e.is_dir {
             vec![folder_icon(&e.path).to_string(), "folder".into()]
@@ -2926,7 +2987,10 @@ impl App {
             }
             let col = if e.hidden() { p.muted } else { p.foreground };
             if compact {
-                if let Some(img) = self.icon_for(&e, icon) {
+                if let Some(g) = self.glyph_for(&e) {
+                    let c = glyph_colour(&p, &e);
+                    self.draw_glyph(g, Rect::new(r.x + pad / 2, r.y, icon, r.h), c);
+                } else if let Some(img) = self.icon_for(&e, icon) {
                     self.cv.image(
                         r.x + pad / 2,
                         r.y + (r.h - img.h) / 2,
@@ -3066,7 +3130,10 @@ impl App {
             if i == cursor {
                 self.cv.frame(r, if sel { p.accent } else { p.border }, 1);
             }
-            if let Some(img) = self.icon_for(&e, si) {
+            if let Some(g) = self.glyph_for(&e) {
+                let col = glyph_colour(&p, &e);
+                self.draw_glyph(g, Rect::new(c.x + pad, r.y, si, row_h), col);
+            } else if let Some(img) = self.icon_for(&e, si) {
                 self.cv.image(
                     c.x + pad,
                     r.y + (row_h - img.h) / 2,
@@ -8278,6 +8345,21 @@ fn trash_has_files(files: &Path) -> bool {
 }
 
 /// Icon names for the XDG folders (the NIRUX set and Papirus have them).
+/// The colour of an entry's Nirufont icon: folders in the accent when it
+/// reads well on the background (else like files), files a little dimmer
+/// than their names, hidden entries muted.
+fn glyph_colour(p: &theme::Palette, e: &Entry) -> u32 {
+    let contrast =
+        |c: u32| (nirukit::theme::luminance(c) - nirukit::theme::luminance(p.background)).abs();
+    if e.hidden() {
+        p.muted
+    } else if e.is_dir && contrast(p.accent) >= 0.3 {
+        p.accent
+    } else {
+        blend(p.muted, p.foreground, 0.6)
+    }
+}
+
 fn folder_icon(p: &Path) -> &'static str {
     let home = theme::home();
     if p == home {

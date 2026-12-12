@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.11.0 (2026-12-12)
+
+Nirufont is NIRUFM's font, with the old fonts as fallback. Built on NIRUKIT
+0.11.0.
+
+- **Nirufont.** The text is Nirufont Mono when it is installed (NIRUKIT
+  0.11.0 puts it first in the suite's monospace pattern), else JetBrains
+  Mono or DejaVu Sans Mono as before; NIRUWM's `font_path` still wins.
+- **Nirufont icons in the sidebar and the small views.** With Nirufont
+  installed and the NIRUX icons (`icons = "nirux"`, the default), the
+  places (`folder-home`, `folder-desktop`, `folder-documents`,
+  `folder-downloads`, `folder-music`, `folder-pictures`, `folder-videos`,
+  `folder-nextcloud`, `folder-git`, `trash`, `recent`, the drives, servers)
+  and the rows of the list and compact views (folders and file types:
+  `file-pdf`, `file-image`, `file-video`, `file-audio`, `file-archive`,
+  `file-code`, `file-sheet`, `file-doc`, ...) are Nirufont icons in the
+  text's colours; the place you are in has the solid drawing in the
+  accent colour, folders the accent when it reads well. The icon and
+  thumbnail views keep the larger NIRUX icon art and the thumbnails.
+  Without Nirufont, or with `icons = "theme"`, every view draws the
+  pictures as before. The eject button is Nirufont's `eject` icon.
+
 ## 0.10.0 (2026-12-07)
 
 The suite's key standard and look (NIRUKIT 0.6.0, NIRUX roadmap phase 5).

@@ -1,6 +1,6 @@
 [package]
 name = "nirufm"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -14,7 +14,7 @@ toml = "0.8"
 libc = "0.2"
 niruicons = { git = "https://github.com/nirucon/niruicons", tag = "v0.1.0" }
 regex-lite = "0.1"
-nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.6.0" }
+nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.11.0" }
 
 [profile.release]
 lto = true

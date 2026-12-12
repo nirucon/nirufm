@@ -10,6 +10,7 @@ mod dir;
 mod edit;
 mod exif;
 mod filter;
+mod glyphs;
 mod icons;
 mod keys;
 mod logo;
