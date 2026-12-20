@@ -424,20 +424,60 @@ pub struct BatchItem {
     pub name: String,
     pub is_dir: bool,
     pub mtime: i64,
+    /// For `{taken}` and `{parent}`; read only when the pattern asks.
+    pub path: Option<std::path::PathBuf>,
+    pub taken: std::cell::OnceCell<Option<String>>,
 }
 
-/// `{n}`, `{n:03}`, `{name}`, `{ext}` and `{date}` in `pattern`. Unknown
-/// braces stay as they are. `dollar` doubles "$" in what is put in, for a
-/// regex replacement.
+impl BatchItem {
+    pub fn new(name: &str, is_dir: bool, mtime: i64, path: Option<std::path::PathBuf>) -> Self {
+        BatchItem {
+            name: name.to_string(),
+            is_dir,
+            mtime,
+            path,
+            taken: std::cell::OnceCell::new(),
+        }
+    }
+    /// The day a photo was taken (EXIF), else the day it was changed.
+    fn taken_day(&self) -> String {
+        self.taken
+            .get_or_init(|| {
+                self.path
+                    .as_deref()
+                    .and_then(crate::exif::read)
+                    .and_then(|x| x.date)
+                    .map(|d| d.chars().take(10).collect())
+            })
+            .clone()
+            .unwrap_or_else(|| crate::dir::human_time(self.mtime)[..10].to_string())
+    }
+    fn parent(&self) -> String {
+        self.path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// `{n}`, `{n:03}`, `{n:03:START}`, `{n:03:START:STEP}`, `{name}`,
+/// `{ext}`, `{date}`, `{taken}` and `{parent}` in `pattern`. Unknown braces
+/// stay as they are. `dollar` doubles "$" in what is put in, for a regex
+/// replacement. `index` counts the items that change from 0.
+#[allow(clippy::too_many_arguments)]
 fn tokens(
     pattern: &str,
-    number: usize,
+    index: usize,
+    first: usize,
     width: usize,
     item: &BatchItem,
     stem: &str,
     ext: &str,
     dollar: bool,
 ) -> String {
+    let number = first + index;
     let mut out = String::with_capacity(pattern.len() + stem.len());
     let mut rest = pattern;
     let put = |out: &mut String, s: &str| {
@@ -460,8 +500,13 @@ fn tokens(
             "name" => put(&mut out, stem),
             "ext" => put(&mut out, ext.trim_start_matches('.')),
             "date" => out.push_str(&crate::dir::human_time(item.mtime)[..10]),
-            _ => match tok.strip_prefix("n:").and_then(|w| w.parse::<usize>().ok()) {
-                Some(w) => out.push_str(&format!("{number:0w$}", w = w.min(12))),
+            "taken" => out.push_str(&item.taken_day()),
+            "parent" => put(&mut out, &item.parent()),
+            _ => match tok
+                .strip_prefix("n:")
+                .and_then(|spec| counter(spec, index, number))
+            {
+                Some(s) => out.push_str(&s),
                 None => {
                     out.push('{');
                     out.push_str(tok);
@@ -473,6 +518,35 @@ fn tokens(
     }
     out.push_str(rest);
     out
+}
+
+/// `WIDTH`, `WIDTH:START` or `WIDTH:START:STEP` of `{n:...}` for the item
+/// at `index` (whose plain number is `number`); the width may be empty
+/// (`{n::10}` counts from 10).
+fn counter(spec: &str, index: usize, number: usize) -> Option<String> {
+    let mut parts = spec.split(':');
+    let w = parts.next()?;
+    let width = if w.is_empty() {
+        0
+    } else {
+        w.parse::<usize>().ok()?
+    }
+    .min(12);
+    let n = match parts.next() {
+        None => number,
+        Some(start) => {
+            let start = start.parse::<usize>().ok()?;
+            let step = match parts.next() {
+                Some(s) => s.parse::<usize>().ok()?,
+                None => 1,
+            };
+            start + index * step
+        }
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{n:0width$}"))
 }
 
 /// New names for a batch rename, or why the pattern is wrong (a regex
@@ -507,7 +581,16 @@ pub fn batch_names(items: &[BatchItem], b: &Batch, first: usize) -> Result<Vec<S
                 return it.name.clone();
             }
             let (stem, ext) = split_name(&it.name, it.is_dir);
-            let with = tokens(&b.replace, number, width, it, stem, ext, re.is_some());
+            let with = tokens(
+                &b.replace,
+                number - first,
+                first,
+                width,
+                it,
+                stem,
+                ext,
+                re.is_some(),
+            );
             number += 1;
             let new = if b.find.is_empty() {
                 if b.replace.is_empty() {
@@ -684,11 +767,7 @@ mod tests {
 
     fn items(v: &[(&str, bool)]) -> Vec<BatchItem> {
         v.iter()
-            .map(|(n, d)| BatchItem {
-                name: n.to_string(),
-                is_dir: *d,
-                mtime: 0,
-            })
+            .map(|(n, d)| BatchItem::new(n, *d, 0, None))
             .collect()
     }
 
@@ -799,5 +878,43 @@ mod tests {
             ["IMG_2024_07.jpg", "nötes.TXT", "my höliday-pics"]
         );
         assert_eq!(Case::Title.next(), Case::Keep);
+    }
+
+    #[test]
+    fn counters_start_and_step_and_folder_names() {
+        let it: Vec<BatchItem> = ["a.jpg", "b.jpg", "c.jpg"]
+            .iter()
+            .map(|n| {
+                BatchItem::new(
+                    n,
+                    false,
+                    0,
+                    Some(std::path::PathBuf::from(format!("/x/Trip/{n}"))),
+                )
+            })
+            .collect();
+        let b = |r: &str| Batch {
+            find: String::new(),
+            replace: r.into(),
+            regex: false,
+            case: Case::Keep,
+        };
+        assert_eq!(
+            batch_names(&it, &b("{parent} {n:03:10:5}"), 1).unwrap(),
+            ["Trip 010.jpg", "Trip 015.jpg", "Trip 020.jpg"]
+        );
+        assert_eq!(
+            batch_names(&it, &b("{n::7}"), 1).unwrap(),
+            ["7.jpg", "8.jpg", "9.jpg"]
+        );
+        assert_eq!(
+            batch_names(&it[..1], &b("{n:2:x}"), 1).unwrap(),
+            ["{n:2:x}.jpg"]
+        );
+        // No EXIF in a missing file: the day it was changed (1970 here).
+        assert_eq!(
+            batch_names(&it[..1], &b("{taken}"), 1).unwrap(),
+            ["1970-01-01.jpg"]
+        );
     }
 }

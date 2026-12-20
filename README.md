@@ -66,8 +66,10 @@ Measured on the same machine in the same X server (Debian 13). A folder of
 - **Batch rename** with F2 on several items: a pattern such as
   `Holiday {n:03}` for the whole name, or find and replace in the names
   (Alt+R makes the find a regex, with `$1` for its groups). `{n}` is a
-  running number (`{n:03}` with three digits), `{name}` the old name,
-  `{ext}` its extension and `{date}` its date. Alt+C changes the case:
+  running number (`{n:03}` with three digits, `{n:03:10:5}` from 10 in
+  steps of 5), `{name}` the old name, `{ext}` its extension, `{date}` its
+  date, `{taken}` the day a photo was taken (EXIF) and `{parent}` the
+  folder's name. Alt+C changes the case:
   lower, UPPER or Title. A preview shows every old and new name and marks
   the ones that clash with a name that exists or with each other; nothing
   is replaced, and one Ctrl+Z puts all the names back.
@@ -88,8 +90,14 @@ Measured on the same machine in the same X server (Debian 13). A folder of
   name, over the files (in the list view it takes whole rows). Ctrl adds to
   the selection, Shift flips what the band covers, Esc puts it back; the
   folder scrolls on when the band reaches its edge.
-- **Tabs and two panes** (F3), **search** below a folder (Ctrl+F) and a
-  **properties** sheet (Alt+Enter).
+- **Tabs and two panes** (F3): F6 copies the selection to the other pane,
+  Shift+F6 moves it, and the menu also unpacks archives into it. A
+  **properties** sheet with Alt+Enter.
+- **Search** below a folder: names with Ctrl+F, the text inside the files
+  with Ctrl+Shift+F (Tab in the field switches). Case and accents do not
+  matter; a text hit is listed as `folder/file:LINE  the line`, with how
+  many more lines match. Binary files, files over 50 MB and `.git`,
+  `node_modules` and `target` are skipped.
 - **Compare two panes** with Shift+F3: items only on one side and files
   that differ in size or time get a mark ("+" only here, an arrow on the
   newer copy), and what the other side lacks is selected, ready for F6,
@@ -101,15 +109,28 @@ Measured on the same machine in the same X server (Debian 13). A folder of
   sheet does too. Nothing is counted unless you ask.
 - **SHA-256** of a file in Properties: S or the button computes it in the
   background with its progress, and Ctrl+C or "Copy checksum" copies it.
+  A checksum file beside it (`SHA256SUMS`, `NAME.sha256`) is compared at
+  once: "✓ matches" or "✗ DIFFERS".
 - **Permissions** in the properties sheet: boxes for who may read, write
   and run (for a folder: open) the item, applied at once, and X to make a
   file executable in one go. When a change is not possible it says why in
   plain words.
-- **Pack and unpack** zip, tar.gz, 7z and more.
+- **Archives:** Enter on a zip, 7z, rar, iso or tar (gz, bz2, xz, zst)
+  looks inside it like a folder, read only (preview, gallery, copy and
+  drag out work; the path bar shows `Downloads / photos.zip / sub`), and
+  Ctrl+E unpacks it. Space previews what is inside without unpacking.
+  "Pack as…" makes zip, tar.gz, tar.xz, tar.zst or 7z.
 - **Drives:** USB sticks and SD cards mount with a click and eject with ⏏
   (udisks2).
-- **Servers:** sftp, ftp, smb and dav through gvfs (Ctrl+K). SSH keys work as
-  in a terminal; hosts from `~/.ssh/config` complete with Tab.
+- **Servers:** sftp, smb, ftp and dav through gvfs (Ctrl+K). The form lists
+  the servers you used lately, the hosts of `~/.ssh/config` and your
+  Tailscale devices with their online state; Up and Down pick one, Enter
+  connects. SFTP uses your own SSH config, keys and agent, as in a
+  terminal, and opens your home folder there; `sftp://host/folder` and
+  `smb://host/share/folder` open that folder. "Add to bookmarks" (Alt+B)
+  keeps a server in the side panel, and a bookmark of a server folder
+  connects again by itself. A server that is off is told at once, and a
+  folder on a slow or lost server is read without freezing the window.
 - **Nextcloud:** copy the public or internal link, share, open in the
   browser, and sync badges on items, all through the desktop client.
 - **Bookmarks** (the GTK list, shared with other programs): Ctrl+D or "Add to
@@ -125,6 +146,18 @@ Measured on the same machine in the same X server (Debian 13). A folder of
   (when `niruprodrive` is installed: send the files or copy a public link)
   and a new mail with the files attached (`xdg-email`, or Thunderbird).
   Each entry shows only when its program is there.
+- **Your own actions** in the menu, from `~/.config/nirufm/actions.toml`:
+
+  ```toml
+  [[action]]
+  name = "Convert to MP3"
+  command = "ffmpeg -n -i %f %n.mp3"   # %f each file, %F all, %n no extension, %d folder
+  types = ["audio/*"]                  # or extensions = ["wav", "flac"]
+  multiple = true                      # also folders = true, terminal = true
+  ```
+
+  Every value is quoted for the shell, so any file name is safe; a failure
+  shows the last line the command printed.
 - **Pictures and PDFs** in the menu, through NIRUEDITVIEW when it is
   installed: "Batch edit pictures…" opens its batch panel for the pictures
   chosen (resize, convert, rename, leave out the location, upright), "Make
@@ -153,10 +186,12 @@ its NIRUFM meaning (type a path from the root). The most used:
 | F2, Ctrl+Shift+N, Ctrl+Alt+N | rename (several: batch rename), new folder, new file |
 | letters, Esc | filter the names, show all again |
 | Space, Ctrl+G | preview, gallery |
-| Ctrl+F, Ctrl+L | search, type a path |
+| Ctrl+F, Ctrl+Shift+F, Ctrl+L | search names, search the text in files, type a path |
+| Enter on an archive, Ctrl+E | look inside, unpack |
+| Ctrl+K, Ctrl+D | connect to a server, bookmark |
 | Alt+Enter, Alt+S | properties, folder size |
 | Ctrl+T, F3 | new tab, two panes |
-| Shift+F3, F6 | compare the panes, copy to the other pane |
+| Shift+F3, F6, Shift+F6 | compare the panes, copy or move to the other pane |
 | Ctrl+1 to Ctrl+4, Ctrl+wheel | views, zoom |
 | F1 or ?, Ctrl+W, Ctrl+Q | the keys, close the tab, quit |
 
@@ -165,6 +200,7 @@ its NIRUFM meaning (type a path from the root). The most used:
 ```sh
 cargo build --release
 sh tests/xvfb.sh target/release/nirufm [DISPLAY]   # end-to-end test in a private Xvfb
+sh tests/server.sh target/release/nirufm sftp://HOST  # a real server, by hand (own gvfs, read only)
 ```
 
 Needs Rust 1.82 or later. On a HiDPI screen it scales itself by
@@ -173,5 +209,6 @@ Needs Rust 1.82 or later. On a HiDPI screen it scales itself by
 the shared MIME database and an icon theme for the types the NIRUX set does
 not draw. Optional: gdk-pixbuf and
 ffmpegthumbnailer (thumbnails), poppler-utils (PDF preview), udisks2 (drives),
-gvfs with gvfs-fuse (servers), zip, unzip, 7z or bsdtar (archives). NIRUX
-installs all of them.
+gvfs with gvfs-fuse and its sftp and smb backends (servers), ssh, tar,
+zstd, xz, zip, unzip, 7-Zip or bsdtar (archives). NIRUX installs all of
+them.

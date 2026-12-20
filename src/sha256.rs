@@ -132,6 +132,94 @@ pub fn file(path: &Path, done: &AtomicU64, stop: &AtomicBool) -> std::io::Result
     Ok(Some(h.hex()))
 }
 
+/// The SHA-256 a checksum file beside `path` gives for it, and that
+/// file's name: `NAME.sha256`, `SHA256SUMS` and the like, in the GNU
+/// (`HASH  NAME`, `HASH *NAME`), BSD (`SHA256 (NAME) = HASH`) or bare-hash
+/// form. Downloads often come with one.
+pub fn expected(path: &Path) -> Option<(String, String)> {
+    let dir = path.parent()?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for ext in ["sha256", "sha256sum", "sha256.txt"] {
+        candidates.push(dir.join(format!("{name}.{ext}")));
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut others: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                (n.contains("sha256") || n == "checksums" || n == "checksums.txt")
+                    && !n.ends_with(".asc")
+                    && !n.ends_with(".sig")
+                    && !n.ends_with(".gpg")
+            })
+            .take(20)
+            .collect();
+        others.sort();
+        candidates.extend(others);
+    }
+    candidates.dedup();
+    for c in candidates {
+        let Ok(meta) = std::fs::metadata(&c) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 1 << 20 || c == path {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&c) else {
+            continue;
+        };
+        let own = c
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let only_this = own.starts_with(&format!("{name}."));
+        if let Some(h) = find_hash(&text, &name, only_this) {
+            return Some((h, own));
+        }
+    }
+    None
+}
+
+fn is_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The hash for `name` in a checksum file's text. `only_this`: the file is
+/// for this one file, so a bare hash counts.
+fn find_hash(text: &str, name: &str, only_this: bool) -> Option<String> {
+    for l in text.lines() {
+        let l = l.trim();
+        // BSD: SHA256 (name) = hash
+        if let Some(rest) = l.strip_prefix("SHA256 (") {
+            if let Some((n, h)) = rest.rsplit_once(") = ") {
+                if n == name && is_hash(h.trim()) {
+                    return Some(h.trim().to_lowercase());
+                }
+            }
+            continue;
+        }
+        let mut parts = l.splitn(2, char::is_whitespace);
+        let (Some(h), rest) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !is_hash(h) {
+            continue;
+        }
+        let n = rest.unwrap_or("").trim_start();
+        let n = n.strip_prefix('*').unwrap_or(n);
+        let n = n.strip_prefix("./").unwrap_or(n);
+        if n == name || (only_this && (n.is_empty() || n.ends_with(&format!("/{name}")))) {
+            return Some(h.to_lowercase());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +269,39 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         assert_eq!(file(&p, &done, &stop).unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn checksum_files_beside_a_download_are_found() {
+        let h = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        assert_eq!(
+            find_hash(&format!("{other}  a.iso\n{h} *b.iso\n"), "b.iso", false),
+            Some(h.clone())
+        );
+        assert_eq!(
+            find_hash(
+                &format!("SHA256 (b.iso) = {}\n", h.to_uppercase()),
+                "b.iso",
+                false
+            ),
+            Some(h.clone())
+        );
+        assert_eq!(find_hash(&format!("{h}\n"), "b.iso", true), Some(h.clone()));
+        assert_eq!(find_hash(&format!("{h}\n"), "b.iso", false), None);
+        let d = std::env::temp_dir().join(format!("nirufm-sums-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x.iso"), "data").unwrap();
+        std::fs::write(
+            d.join("SHA256SUMS"),
+            format!("{other}  y.iso\n{h}  x.iso\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            expected(&d.join("x.iso")),
+            Some((h.clone(), "SHA256SUMS".to_string()))
+        );
+        assert_eq!(expected(&d.join("SHA256SUMS")), None);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

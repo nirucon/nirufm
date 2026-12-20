@@ -46,6 +46,9 @@ pub enum K {
     OtherPane,
     Compare,
     CopyAcross,
+    MoveAcross,
+    Unpack,
+    SearchContents,
     Terminal,
     Reload,
     Bookmark,
@@ -80,7 +83,12 @@ pub fn main() -> Keymap<K> {
         .bind("Alt+Left, Alt+Right", K::BackForward, "back, forward")
         .bind("Ctrl+L", K::PathEdit, "type a path")
         .bind("/", K::PathRoot, "type a path from /")
-        .bind("Ctrl+F", K::Search, "search below")
+        .bind("Ctrl+F", K::Search, "search names below (Tab: in files)")
+        .bind(
+            "Ctrl+Shift+F",
+            K::SearchContents,
+            "search in the files' text",
+        )
         .bind(CLOSE_KEYS, K::Escape, "clear the filter, cancel, unselect")
         .bind("Ctrl+H", K::Hidden, "hidden files")
         .bind(
@@ -122,6 +130,7 @@ pub fn main() -> Keymap<K> {
         .bind("Ctrl+Alt+N", K::NewFile, "new empty file (templates: menu)")
         .bind("Alt+Enter, ~Alt+KP_Enter", K::Props, "properties")
         .bind("Alt+S", K::FolderSize, "folder size")
+        .bind("Ctrl+E", K::Unpack, "unpack (inside an archive: all of it)")
         .bind("Ctrl+A", K::SelectAll, "select all")
         .section("WINDOW")
         .bind(HELP_KEYS, K::Help, "the keys")
@@ -136,6 +145,7 @@ pub fn main() -> Keymap<K> {
         .bind("Tab", K::OtherPane, "other pane")
         .bind("Shift+F3", K::Compare, "compare the panes")
         .bind("F6", K::CopyAcross, "copy to the other pane")
+        .bind("Shift+F6", K::MoveAcross, "move to the other pane")
         .bind("F4", K::Terminal, "terminal here")
         .bind("F5, Ctrl+R", K::Reload, "reload")
         .bind("Ctrl+D", K::Bookmark, "bookmark")
@@ -421,5 +431,24 @@ mod tests {
         assert_eq!(names, ["BROWSE", "FILES", "WINDOW", "GALLERY"]);
         assert!(h[0].1.iter().any(|r| r.0 == "letters"));
         assert!(h[2].1.iter().any(|r| r.0 == "?, F1"));
+    }
+
+    #[test]
+    fn keys_of_0_13() {
+        let m = main();
+        assert_eq!(lookup(&m, &ev(0x65, true, false, false)), Some(K::Unpack));
+        assert_eq!(
+            lookup(&m, &ev(0xffc3, false, true, false)),
+            Some(K::MoveAcross)
+        );
+        assert_eq!(
+            lookup(&m, &ev(0xffc3, false, false, false)),
+            Some(K::CopyAcross)
+        );
+        assert_eq!(
+            lookup(&m, &ev(0x46, true, true, false)),
+            Some(K::SearchContents)
+        );
+        assert_eq!(lookup(&m, &ev(0x66, true, false, false)), Some(K::Search));
     }
 }

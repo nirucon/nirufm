@@ -65,6 +65,9 @@ struct Tab {
     search: Option<String>,
     /// Typed letters: only names that hold them are shown.
     filter: String,
+    /// A folder on a server being read off the window's thread: the
+    /// read's number and when it started.
+    loading: Option<(u64, Instant)>,
 }
 
 impl Tab {
@@ -82,6 +85,7 @@ impl Tab {
             error: None,
             search: None,
             filter: String::new(),
+            loading: None,
         }
     }
     fn entry(&self, i: usize) -> Option<&Entry> {
@@ -99,6 +103,19 @@ impl Tab {
             .collect()
     }
     fn title(&self) -> String {
+        // The top of a server or an archive shows its name, not the
+        // folder NIRUFM keeps it in.
+        if let Some(m) = crate::remote::mount_of(&self.path).filter(|m| m.path == self.path) {
+            return m.label;
+        }
+        if let Some((root, archive)) = crate::archive::view_of(&self.path) {
+            if root == self.path {
+                return archive
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+        }
         self.path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -136,6 +153,11 @@ enum Hit {
     /// A button of the properties sheet: count the size, the checksum,
     /// copy the checksum.
     PropsButton(PropsButton),
+    /// A server in the Connect form, and its "add to bookmarks" box.
+    Server(usize),
+    ServerKeep,
+    /// A format of the Pack dialog.
+    PackFormat(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,7 +195,7 @@ pub struct App {
     /// sidebar and the list and compact views use them ([`crate::glyphs`]).
     nirufont: bool,
     icons: Icons,
-    mime: Mime,
+    mime: std::sync::Arc<Mime>,
     p: Palette,
     theme: String,
     m: Metrics,
@@ -267,6 +289,8 @@ pub struct App {
     drop_target: Option<DropAt>,
     /// A rubber band being drawn over the files.
     band: Option<crate::band::Band>,
+    /// An address to bookmark when its connection succeeds.
+    bookmark_after: Option<String>,
     /// Pixels per step the folder scrolls while a band or a drag is held at
     /// its edge, and when the next step is due.
     edge: i32,
@@ -320,6 +344,37 @@ pub struct App {
     search_rx: std::sync::mpsc::Receiver<(usize, Vec<Entry>, bool)>,
     gallery_tx: std::sync::mpsc::Sender<(PathBuf, Option<crate::canvas::Image>)>,
     gallery_rx: std::sync::mpsc::Receiver<(PathBuf, Option<crate::canvas::Image>)>,
+    /// Folders on servers read on threads: (read number, result).
+    load_tx: std::sync::mpsc::Sender<(u64, Result<Vec<Entry>, String>)>,
+    load_rx: std::sync::mpsc::Receiver<(u64, Result<Vec<Entry>, String>)>,
+    load_gen: u64,
+    /// What each read waits to keep (cursor, selection), by read number.
+    loads: std::collections::HashMap<u64, Keep>,
+    /// Search looks in the files' text, not only their names.
+    search_contents: bool,
+    /// Archives looked inside this session (removed on quit).
+    views: Vec<PathBuf>,
+    /// The "Pack as" dialog.
+    pack: Option<PackForm>,
+    /// Your actions the open menu lists.
+    menu_actions: Vec<crate::actions::Action>,
+}
+
+/// What a folder read keeps from before: the item under the cursor, the
+/// anchor and the selection, by name.
+struct Keep {
+    reset: bool,
+    cursor: Option<String>,
+    anchor: Option<String>,
+    selected: Vec<String>,
+}
+
+/// Packing the selection: a name and a format.
+struct PackForm {
+    paths: Vec<PathBuf>,
+    name: crate::edit::LineEdit,
+    formats: Vec<(&'static str, &'static str)>,
+    format: usize,
 }
 
 /// The photo and film viewer.
@@ -402,6 +457,8 @@ enum FieldId {
     Connect(usize),
     /// 0 find, 1 replace.
     Batch(usize),
+    /// The name in the Pack dialog.
+    Pack,
 }
 
 struct ConnectForm {
@@ -412,6 +469,11 @@ struct ConnectForm {
     field: usize,
     login: bool,
     note: Option<String>,
+    /// Servers to pick: recent ones, ~/.ssh/config, Tailscale devices.
+    servers: Vec<crate::remote::Server>,
+    pick: Option<usize>,
+    /// Add the address to the bookmarks once connected.
+    keep: bool,
 }
 
 struct Preview {
@@ -457,7 +519,8 @@ impl Drop for Props {
 enum Sha {
     Idle,
     Running,
-    Done(String),
+    /// The hash, and what a checksum file beside it says of it.
+    Done(String, Option<String>),
     Failed(String),
 }
 
@@ -515,7 +578,6 @@ enum Act {
     EmptyTrash,
     Extract,
     PackZip,
-    PackTar,
     NewFolder,
     NewFile,
     /// A copy of the template at this place in `menu_templates`.
@@ -559,6 +621,18 @@ enum Act {
     Compare,
     /// Copy the selection to the folder of the other pane.
     CopyAcross,
+    /// Move it there.
+    MoveAcross,
+    /// Unpack the archives chosen into the other pane's folder.
+    UnpackAcross,
+    /// Unpack the archives chosen here (inside one: all of it).
+    Unpack,
+    /// Look inside an archive.
+    Browse,
+    /// Pack in a format chosen in a dialog.
+    PackAs,
+    /// One of your actions (`~/.config/nirufm/actions.toml`) in the menu.
+    User(u8),
 }
 
 struct Menu {
@@ -624,6 +698,9 @@ impl App {
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let (gallery_tx, gallery_rx) = std::sync::mpsc::channel();
         let (search_tx, search_rx) = std::sync::mpsc::channel();
+        let (load_tx, load_rx) = std::sync::mpsc::channel();
+        // Archive views a NIRUFM that did not close left behind.
+        std::thread::spawn(|| crate::archive::sweep_views(Duration::from_secs(12 * 3600)));
         let (nc_tx, nc_rx) = std::sync::mpsc::channel();
         let (note_tx, note_rx) = std::sync::mpsc::channel();
         // A drive plugged in or pulled out shows up in /dev/disk/by-id;
@@ -659,7 +736,7 @@ impl App {
         let mut app = App {
             cv: Canvas::new((1120.0 * s) as i32, (720.0 * s) as i32),
             icons: Icons::new(&p, crate::icons::configured_style(&theme::config_home())),
-            mime: Mime::load(),
+            mime: std::sync::Arc::new(Mime::load()),
             x,
             ext,
             tiles: Vec::new(),
@@ -770,6 +847,15 @@ impl App {
             search_rx,
             gallery_tx,
             gallery_rx,
+            load_tx,
+            load_rx,
+            load_gen: 0,
+            bookmark_after: None,
+            loads: std::collections::HashMap::new(),
+            search_contents: false,
+            views: Vec::new(),
+            pack: None,
+            menu_actions: Vec::new(),
         };
         app.load_tab(0, true);
         app.x.map()?;
@@ -834,14 +920,56 @@ impl App {
                 self.apply_memory(&path);
             }
         }
-        let (all, error) = match dir::read(&path, &self.mime) {
+        let keep = Keep {
+            reset,
+            cursor: keep,
+            anchor: keep_anchor,
+            selected: keep_sel,
+        };
+        if crate::remote::is_remote(&path) {
+            // A server can be slow or gone: read on a thread, never wait
+            // here. The window says it is reading, then that the server
+            // does not answer.
+            self.load_gen += 1;
+            let gen = self.load_gen;
+            let (tx, wake, mime) = (self.load_tx.clone(), self.wake, self.mime.clone());
+            std::thread::spawn(move || {
+                let r = dir::read(&path, &mime).map_err(|e| e.to_string());
+                let _ = tx.send((gen, r));
+                crate::ops::poke(wake);
+            });
+            let t = &mut self.tabs[i];
+            if reset || t.loading.is_some() {
+                t.all.clear();
+                t.shown.clear();
+                t.selected.clear();
+                t.error = None;
+            }
+            t.loading = Some((gen, Instant::now()));
+            self.loads.insert(gen, keep);
+            if i == self.active {
+                self.set_window_title();
+            }
+            self.dirty = true;
+            return;
+        }
+        self.tabs[i].loading = None;
+        let read = dir::read(&path, &self.mime).map_err(|e| e.to_string());
+        self.finish_load(i, read, keep);
+    }
+
+    /// A folder's items are in: show them, keeping the cursor and the
+    /// selection by name.
+    fn finish_load(&mut self, i: usize, read: Result<Vec<Entry>, String>, keep: Keep) {
+        let (all, error) = match read {
             Ok(mut v) => {
                 dir::sort(&mut v, self.sort, self.reverse);
                 (v, None)
             }
-            Err(e) => (Vec::new(), Some(e.to_string())),
+            Err(e) => (Vec::new(), Some(e)),
         };
         let hidden = self.hidden;
+        let reset = keep.reset;
         let t = &mut self.tabs[i];
         t.all = all;
         t.error = error;
@@ -849,12 +977,14 @@ impl App {
         t.selected = t
             .shown
             .iter()
-            .map(|k| keep_sel.contains(&t.all[*k].name))
+            .map(|k| keep.selected.contains(&t.all[*k].name))
             .collect();
         t.cursor = keep
+            .cursor
             .and_then(|n| t.shown.iter().position(|k| t.all[*k].name == n))
             .unwrap_or(0);
-        t.anchor = keep_anchor
+        t.anchor = keep
+            .anchor
             .and_then(|n| t.shown.iter().position(|k| t.all[*k].name == n))
             .unwrap_or(t.cursor);
         if reset {
@@ -865,14 +995,42 @@ impl App {
             if reset {
                 self.nextcloud_status();
             }
-            let _ = self
-                .x
-                .set_title(&format!("{} · NIRUFM", places::pretty(&self.tabs[i].path)));
+            self.set_window_title();
         }
         if self.compare.is_some() {
             self.recompare(false);
         }
         self.dirty = true;
+    }
+
+    /// A folder read on a thread has come back.
+    fn loaded(&mut self, gen: u64, read: Result<Vec<Entry>, String>) {
+        let Some(keep) = self.loads.remove(&gen) else {
+            return;
+        };
+        let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.loading.is_some_and(|(g, _)| g == gen))
+        else {
+            return;
+        };
+        self.tabs[i].loading = None;
+        let read = read.map_err(|e| {
+            if e.contains("os error 107") || e.contains("os error 5") || e.contains("os error 110")
+            {
+                "The server does not answer. F5 tries again; the side panel disconnects it."
+                    .to_string()
+            } else {
+                e
+            }
+        });
+        self.finish_load(i, read, keep);
+    }
+
+    fn set_window_title(&mut self) {
+        let shown = display_path(&self.tab().path);
+        let _ = self.x.set_title(&format!("{shown} · NIRUFM"));
     }
 
     fn rewatch(&mut self) {
@@ -884,6 +1042,10 @@ impl App {
             self.watch = -1;
         }
         use std::os::unix::ffi::OsStrExt;
+        // inotify sees nothing on a server, and could wait on one.
+        if crate::remote::is_remote(&self.tab().path) {
+            return;
+        }
         if let Ok(c) = std::ffi::CString::new(self.tab().path.as_os_str().as_bytes()) {
             let mask = libc::IN_CREATE
                 | libc::IN_DELETE
@@ -945,7 +1107,12 @@ impl App {
     }
 
     fn go(&mut self, path: PathBuf) {
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        // canonicalize would wait on a server that does not answer.
+        let path = if crate::remote::is_remote(&path) {
+            path
+        } else {
+            std::fs::canonicalize(&path).unwrap_or(path)
+        };
         if path == self.tab().path {
             // The same folder, but showing search results or Recent: show
             // the folder itself again.
@@ -998,9 +1165,45 @@ impl App {
     }
 
     fn up(&mut self) {
-        if let Some(parent) = self.tab().path.parent().map(Path::to_path_buf) {
+        let path = self.tab().path.clone();
+        if let Some((root, archive)) = crate::archive::view_of(&path) {
+            if root == path {
+                // Up from the top of an archive: its folder, with it chosen.
+                if let Some(dir) = archive.parent() {
+                    self.go(dir.to_path_buf());
+                    let t = self.tab_mut();
+                    if let Some(pos) = t.shown.iter().position(|k| t.all[*k].path == archive) {
+                        t.cursor = pos;
+                        t.anchor = pos;
+                    }
+                    self.reveal();
+                }
+                return;
+            }
+        }
+        if crate::remote::mount_of(&path).is_some_and(|m| m.path == path) {
+            self.flash("This is the top of the server".into());
+            return;
+        }
+        if let Some(parent) = path.parent().map(Path::to_path_buf) {
             self.go(parent);
         }
+    }
+
+    /// Whether `p` is inside an archive being looked at; then says so and
+    /// how to change it (unpack it).
+    fn refuse_in_archive(&mut self, p: &Path) -> bool {
+        let Some((_, archive)) = crate::archive::view_of(p) else {
+            return false;
+        };
+        let name = archive
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.flash_error(format!(
+            "This is a look inside {name} and cannot be changed: Ctrl+E unpacks it"
+        ));
+        true
     }
 
     fn new_tab(&mut self, path: PathBuf) {
@@ -1053,6 +1256,9 @@ impl App {
         }
         if e.is_dir {
             self.go(e.path);
+        } else if crate::archive::is_archive(&e.name) && !e.name.to_lowercase().ends_with(".jar") {
+            // Enter on an archive looks inside it, like a folder.
+            self.submit(crate::ops::Job::Browse { archive: e.path });
         } else {
             spawn("xdg-open", &[e.path.as_os_str()], None);
             self.flash(format!("Opening {}", e.name));
@@ -1416,13 +1622,27 @@ impl App {
                             );
                         }
                         if let Ok(g) = pr.sha.lock() {
-                            if let Sha::Done(h) = &*g {
+                            if let Sha::Done(h, check) = &*g {
                                 eprintln!("propssha {h}");
+                                if let Some(c) = check {
+                                    eprintln!("propscheck {c}");
+                                }
                             }
                         }
                     }
                     if let Some((l, r)) = &self.compare {
                         eprintln!("compare {} {}", l.len(), r.len());
+                    }
+                    if let Some((m, _)) = &self.message {
+                        eprintln!("message {m}");
+                    }
+                    if let Some(f) = &self.connect {
+                        for sv in &f.servers {
+                            eprintln!("server {} {} {}", sv.name, sv.uri, sv.note);
+                        }
+                    }
+                    if let Some(f) = &self.pack {
+                        eprintln!("pack {} {}", f.name.text, f.formats[f.format].0);
                     }
                     if let Some(a) = &self.ask {
                         eprintln!("ask {} all {}", a.name, a.all);
@@ -1459,6 +1679,13 @@ impl App {
             if let Some((_, t)) = &self.spring {
                 let left = t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
                 timeout = if timeout < 0 { left } else { timeout.min(left) };
+            }
+            if let Some(since) = self.tab().loading.map(|(_, t)| t) {
+                // Redraw when the read has taken long enough to say so.
+                let left = SLOW_READ.saturating_sub(since.elapsed()).as_millis() as i32 + 1;
+                if left > 1 {
+                    timeout = if timeout < 0 { left } else { timeout.min(left) };
+                }
             }
             if let Some((_, t)) = &self.message {
                 let left = Duration::from_secs(3)
@@ -1512,6 +1739,10 @@ impl App {
             if n == 3 && fds[2].revents & libc::POLLIN != 0 {
                 self.drain_inotify();
             }
+        }
+        // The archives looked inside go with the window.
+        for v in self.views.drain(..) {
+            crate::archive::remove_view(&v);
         }
         Ok(())
     }
@@ -1699,8 +1930,37 @@ impl App {
                 return self.field_press(id, x, shift);
             }
         }
-        if self.connect.is_some() {
-            // The form is modal: only its fields take presses.
+        if self.connect.is_some() || self.pack.is_some() {
+            // The forms are modal: only their fields, rows and boxes take
+            // presses.
+            if b == 1 {
+                match self.hit(x, y) {
+                    Some(Hit::Server(i)) => {
+                        let again = self.connect.as_ref().is_some_and(|f| f.pick == Some(i))
+                            && self.last_click.is_some_and(|(t, k)| {
+                                k == usize::MAX - i && t.elapsed() < DOUBLE_CLICK
+                            });
+                        self.pick_server(i);
+                        self.last_click = Some((Instant::now(), usize::MAX - i));
+                        if again {
+                            self.connect_now();
+                        }
+                    }
+                    Some(Hit::ServerKeep) => {
+                        if let Some(f) = self.connect.as_mut() {
+                            f.keep = !f.keep;
+                            self.dirty = true;
+                        }
+                    }
+                    Some(Hit::PackFormat(k)) => {
+                        if let Some(f) = self.pack.as_mut() {
+                            f.format = k;
+                            self.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         if self.chooser.is_some() {
@@ -1947,7 +2207,10 @@ impl App {
             return self.props_key(sym, shift, ctrl);
         }
         if self.connect.is_some() {
-            return self.connect_key(sym, ctrl, shift);
+            return self.connect_key(sym, ctrl, shift, alt);
+        }
+        if self.pack.is_some() {
+            return self.pack_key(sym, ctrl, shift, alt);
         }
         if self.chooser.is_some() {
             return self.chooser_key(sym);
@@ -2077,6 +2340,8 @@ impl App {
             K::Compare => self.act(Act::Compare),
             K::Split => self.toggle_split(),
             K::CopyAcross => self.act(Act::CopyAcross),
+            K::MoveAcross => self.act(Act::MoveAcross),
+            K::Unpack => self.act(Act::Unpack),
             K::FolderSize => self.act(Act::FolderSize),
             K::OtherPane => {
                 if let Some((other, _)) = self.split.and_then(|_| self.other_pane()) {
@@ -2179,8 +2444,14 @@ impl App {
             K::Redo => self.redo_last(),
             K::Connect => self.act(Act::Connect),
             K::Gallery => self.open_gallery(None),
-            K::Search => {
-                // Search below this folder.
+            K::Search | K::SearchContents => {
+                // Search below this folder: names, or (Ctrl+Shift+F, or Tab
+                // in the field) the text in the files.
+                if a == K::SearchContents {
+                    self.search_contents = true;
+                } else if self.tab().search.is_none() {
+                    self.search_contents = false;
+                }
                 let q = self.tab().search.clone().unwrap_or_default();
                 let q = if q == RECENT { String::new() } else { q };
                 self.search_edit = Some(crate::edit::LineEdit::selecting(&q, 0, q.len()));
@@ -2462,6 +2733,7 @@ impl App {
         self.draw_help();
         self.draw_confirm();
         self.draw_connect();
+        self.draw_pack();
         self.draw_batch();
         self.draw_chooser();
         self.draw_ask();
@@ -2679,9 +2951,17 @@ impl App {
                 "Recently used files".to_string()
             } else {
                 // A long path gives way, the field keeps at least half.
-                let room = r.w / 2 - self.text.width("Search : ", font);
-                let at = places::pretty(&self.tab().path);
-                format!("Search {}: ", self.text.ellipsize(&at, font, room.max(0)))
+                let what = if self.search_contents {
+                    "Text in files"
+                } else {
+                    "Names"
+                };
+                let room = r.w / 2 - self.text.width(&format!("{what} in : "), font);
+                let at = display_path(&self.tab().path);
+                format!(
+                    "{what} in {}: ",
+                    self.text.ellipsize(&at, font, room.max(0))
+                )
             };
             let lw = self
                 .text
@@ -2708,25 +2988,7 @@ impl App {
         }
         // Breadcrumbs: ~ / Documents / Work. The last one is current.
         let path = self.tab().path.clone();
-        let home = theme::home();
-        let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
-        let mut acc = PathBuf::new();
-        let under_home = path.starts_with(&home) && home != Path::new("/");
-        if under_home {
-            crumbs.push(("~".into(), home.clone()));
-            acc = home.clone();
-            for c in path.strip_prefix(&home).unwrap().components() {
-                acc.push(c);
-                crumbs.push((c.as_os_str().to_string_lossy().into_owned(), acc.clone()));
-            }
-        } else {
-            crumbs.push(("/".into(), PathBuf::from("/")));
-            acc.push("/");
-            for c in path.components().skip(1) {
-                acc.push(c);
-                crumbs.push((c.as_os_str().to_string_lossy().into_owned(), acc.clone()));
-            }
-        }
+        let crumbs = crumbs_for(&path);
         let sep = " / ";
         let avail = bar.x + bar.w - x - pad;
         // Leading crumbs give way to "…" when the path is long.
@@ -2829,9 +3091,37 @@ impl App {
         let c = self.content;
         self.hits.push((c, Hit::Content));
         self.cv.set_clip(c);
+        if let Some((_, since)) = self.tab().loading.filter(|_| self.tab().all.is_empty()) {
+            let slow = since.elapsed() >= SLOW_READ;
+            crate::logo::splash(
+                &mut self.cv,
+                c,
+                &p,
+                if slow { "NO ANSWER" } else { "READING" },
+            );
+            let small = self.m.small;
+            let msg = if slow {
+                "The server does not answer yet. Esc or another folder leaves; F5 tries again."
+            } else {
+                "Reading the folder from the server…"
+            };
+            let tw = self.text.width(msg, small);
+            self.text.draw(
+                &mut self.cv,
+                c.x + (c.w - tw) / 2,
+                c.y + c.h / 2 + c.h / 5,
+                msg,
+                small,
+                if slow { p.warning } else { p.muted },
+            );
+            self.cv.unclip();
+            return;
+        }
         if let Some(err) = self.tab().error.clone() {
             let tag = if err.contains("os error 2") {
                 "NOT FOUND"
+            } else if err.starts_with("The server") {
+                "NO ANSWER"
             } else {
                 "NO ACCESS"
             };
@@ -3274,9 +3564,18 @@ impl App {
             .sum();
         let mut left = if t.search.is_some() {
             format!(
-                "{n} found{}",
+                "{n} found{}{}",
                 if self.searching {
                     " · searching…"
+                } else {
+                    ""
+                },
+                if self.search_edit.is_some() {
+                    if self.search_contents {
+                        " · Tab: search names"
+                    } else {
+                        " · Tab: search the text in files"
+                    }
                 } else {
                     ""
                 }
@@ -3290,7 +3589,22 @@ impl App {
                 left.push_str(&format!(" ({})", dir::human_size(sel_bytes)));
             }
         }
-        if let Some((free, _)) = dir::space(&t.path) {
+        let remote = crate::remote::is_remote(&t.path);
+        let inside = crate::archive::view_of(&t.path);
+        if let Some((_, archive)) = &inside {
+            left.push_str(&format!(
+                " · inside {}, read only · Ctrl+E unpacks it",
+                archive
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ));
+        } else if remote {
+            // statvfs would wait on a server that is gone.
+            if t.loading.is_some() {
+                left.push_str(" · reading…");
+            }
+        } else if let Some((free, _)) = dir::space(&t.path) {
             left.push_str(&format!(" · {} free", dir::human_size(free)));
         }
         if self.hidden {
@@ -3426,9 +3740,35 @@ impl App {
 
     fn submit_as(&mut self, job: crate::ops::Job, origin: Origin) {
         use crate::ops::Job;
+        // A look inside an archive is not changed by anything.
+        let touched: Vec<&Path> = match &job {
+            Job::Copy { dst, .. } | Job::Extract { dst, .. } => vec![dst.as_path()],
+            Job::Move { srcs, dst } => srcs
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([dst.as_path()])
+                .collect(),
+            Job::Trash { paths } | Job::Delete { paths } => {
+                paths.iter().map(PathBuf::as_path).collect()
+            }
+            Job::Compress { out, .. } => vec![out.as_path()],
+            _ => Vec::new(),
+        };
+        if let Some(p) = touched
+            .into_iter()
+            .find(|p| crate::archive::view_of(p).is_some())
+            .map(Path::to_path_buf)
+        {
+            self.refuse_in_archive(&p);
+            return;
+        }
         let changes_files = !matches!(
             job,
-            Job::Mount { .. } | Job::Eject { .. } | Job::Connect { .. } | Job::Disconnect { .. }
+            Job::Mount { .. }
+                | Job::Eject { .. }
+                | Job::Connect { .. }
+                | Job::Disconnect { .. }
+                | Job::Browse { .. }
         );
         if origin == Origin::New && changes_files {
             // Redoing on top of another change could undo the wrong thing.
@@ -3471,6 +3811,9 @@ impl App {
                 .map(|img| std::rc::Rc::new(crate::icons::scale_to_fit(&img, b, b)));
             self.thumb_img.insert(d.path, fitted);
             self.dirty = true;
+        }
+        while let Ok((gen, read)) = self.load_rx.try_recv() {
+            self.loaded(gen, read);
         }
         while let Ok((note, err)) = self.note_rx.try_recv() {
             if err {
@@ -3571,8 +3914,15 @@ impl App {
                         self.remember_undo(u, origin);
                     }
                     self.select_after = created;
+                    if let Some(uri) = self.bookmark_after.take().filter(|_| open.is_some()) {
+                        let _ = crate::remote::add_bookmark_uri(&uri);
+                    }
                     if let Some(dir) = open {
-                        self.refresh_places();
+                        if dir.starts_with(crate::archive::views_root()) {
+                            self.views.push(dir.clone());
+                        } else {
+                            self.refresh_places();
+                        }
                         self.go(dir);
                     } else if summary == "Safe to remove" {
                         self.refresh_places();
@@ -3648,6 +3998,20 @@ impl App {
         self.error = false;
         let here = self.tab().path.clone();
         let sel = self.selection_paths();
+        let writes_here = matches!(
+            a,
+            Act::Cut
+                | Act::Rename
+                | Act::NewFolder
+                | Act::NewFile
+                | Act::NewFrom(_)
+                | Act::PackZip
+                | Act::PackAs
+                | Act::Paste
+        );
+        if writes_here && self.refuse_in_archive(&here) {
+            return;
+        }
         match a {
             Act::Open => self.open_selection(),
             Act::OpenTab => {
@@ -3751,11 +4115,11 @@ impl App {
                     });
                 }
             }
-            Act::PackZip | Act::PackTar => {
+            Act::PackZip => {
                 if sel.is_empty() {
                     return;
                 }
-                let ext = if a == Act::PackZip { ".zip" } else { ".tar.gz" };
+                let ext = ".zip";
                 let base = if sel.len() == 1 {
                     let n = sel[0]
                         .file_name()
@@ -3961,10 +4325,15 @@ impl App {
                 }
             }
             Act::FolderSize => self.folder_size(),
+            Act::User(k) => {
+                if let Some(a) = self.menu_actions.get(k as usize).cloned() {
+                    self.run_action(&a, &sel, &here);
+                }
+            }
             Act::Compare => self.toggle_compare(),
-            Act::CopyAcross => {
+            Act::CopyAcross | Act::MoveAcross | Act::UnpackAcross => {
                 let Some((other, _)) = self.other_pane() else {
-                    self.flash_error("Copying across needs two panes: F3".into());
+                    self.flash_error("This needs two panes: F3".into());
                     return;
                 };
                 if sel.is_empty() {
@@ -3975,7 +4344,58 @@ impl App {
                     self.flash_error("Both panes show the same folder".into());
                     return;
                 }
-                self.submit(crate::ops::Job::Copy { srcs: sel, dst });
+                match a {
+                    Act::MoveAcross => {
+                        if self.refuse_in_archive(&here) {
+                            return;
+                        }
+                        self.submit(crate::ops::Job::Move { srcs: sel, dst })
+                    }
+                    Act::UnpackAcross => {
+                        for archive in sel
+                            .into_iter()
+                            .filter(|p| crate::archive::is_archive(&p.to_string_lossy()))
+                        {
+                            self.submit(crate::ops::Job::Extract {
+                                archive,
+                                dst: dst.clone(),
+                            });
+                        }
+                    }
+                    _ => self.submit(crate::ops::Job::Copy { srcs: sel, dst }),
+                }
+            }
+            Act::Unpack => {
+                // Inside an archive: all of it, beside the archive.
+                if let Some((_, archive)) = crate::archive::view_of(&here) {
+                    let dst = archive.parent().map(Path::to_path_buf).unwrap_or(here);
+                    self.submit(crate::ops::Job::Extract { archive, dst });
+                    return;
+                }
+                let archives: Vec<PathBuf> = sel
+                    .into_iter()
+                    .filter(|p| p.is_file() && crate::archive::is_archive(&p.to_string_lossy()))
+                    .collect();
+                if archives.is_empty() {
+                    self.flash_error("Choose an archive to unpack".into());
+                }
+                for archive in archives {
+                    self.submit(crate::ops::Job::Extract {
+                        archive,
+                        dst: here.clone(),
+                    });
+                }
+            }
+            Act::Browse => {
+                if let Some(archive) = sel.into_iter().next() {
+                    self.submit(crate::ops::Job::Browse { archive });
+                }
+            }
+            Act::PackAs => {
+                if sel.is_empty() {
+                    return;
+                }
+                self.start_pack(sel);
             }
             Act::OpenWithOther => {
                 if let Some(mime) = self.menu_mime.clone() {
@@ -4406,6 +4826,7 @@ impl App {
                     .as_mut()
                     .map(|b| if k == 0 { &mut b.find } else { &mut b.replace })
             }
+            FieldId::Pack => self.pack.as_mut().map(|f| &mut f.name),
         }
     }
 
@@ -4556,11 +4977,12 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let m = std::fs::metadata(p).ok();
-                crate::edit::BatchItem {
-                    name,
-                    is_dir: m.as_ref().is_some_and(|m| m.is_dir()),
-                    mtime: m.as_ref().map_or(0, |m| m.mtime()),
-                }
+                crate::edit::BatchItem::new(
+                    &name,
+                    m.as_ref().is_some_and(|m| m.is_dir()),
+                    m.as_ref().map_or(0, |m| m.mtime()),
+                    Some(p.clone()),
+                )
             })
             .collect();
         self.batch = Some(BatchRename {
@@ -4783,10 +5205,20 @@ impl App {
                     .iter()
                     .any(|p| crate::archive::is_archive(&p.to_string_lossy()))
                 {
-                    items.push(("Unpack here".into(), Act::Extract, ""));
+                    if sel.len() == 1 {
+                        items.push(("Look inside".into(), Act::Browse, "Enter"));
+                    }
+                    items.push(("Unpack here".into(), Act::Extract, "Ctrl+E"));
+                    if self.split.is_some() {
+                        items.push(("Unpack to the other pane".into(), Act::UnpackAcross, ""));
+                    }
+                }
+                if self.split.is_some() {
+                    items.push(("Copy to the other pane".into(), Act::CopyAcross, "F6"));
+                    items.push(("Move to the other pane".into(), Act::MoveAcross, "Shift+F6"));
                 }
                 items.push(("Pack as .zip".into(), Act::PackZip, ""));
-                items.push(("Pack as .tar.gz".into(), Act::PackTar, ""));
+                items.push(("Pack as…".into(), Act::PackAs, "tar.gz, xz, zst, 7z"));
                 items.push(("Move to the trash".into(), Act::Trash, "Del"));
                 items.push(("Delete permanently".into(), Act::Delete, "Shift+Del"));
                 if sel.len() == 1 && mimes_image(&self.mime, &sel[0]) {
@@ -4850,8 +5282,32 @@ impl App {
                 {
                     items.push(("Send by email".into(), Act::Mail, "attached"));
                 }
-                if self.split.is_some() {
-                    items.push(("Copy to the other pane".into(), Act::CopyAcross, "F6"));
+                // Your own actions for what is chosen.
+                self.menu_actions.clear();
+                match crate::actions::load() {
+                    Ok(all) => {
+                        let t = self.tab();
+                        let chosen: Vec<(PathBuf, String, bool)> = sel
+                            .iter()
+                            .map(|p| {
+                                let e = t.all.iter().find(|e| &e.path == p);
+                                (
+                                    p.clone(),
+                                    e.map(|e| e.mime.clone()).unwrap_or_default(),
+                                    e.map_or_else(|| p.is_dir(), |e| e.is_dir),
+                                )
+                            })
+                            .collect();
+                        self.menu_actions = all
+                            .into_iter()
+                            .filter(|a| a.fits(&chosen))
+                            .take(12)
+                            .collect();
+                    }
+                    Err(e) => self.flash_error(e),
+                }
+                for (k, a) in self.menu_actions.iter().enumerate() {
+                    items.push((a.name.clone(), Act::User(k as u8), "action"));
                 }
                 if sel.iter().any(|p| p.is_dir()) {
                     items.push(("Folder size".into(), Act::FolderSize, "Alt+S"));
@@ -4859,7 +5315,11 @@ impl App {
                 items.push(("Properties".into(), Act::Props, "Alt+Enter"));
             }
         } else {
-            if !trash {
+            let inside = crate::archive::view_of(&self.tab().path).is_some();
+            if inside {
+                items.push(("Unpack the whole archive".into(), Act::Unpack, "Ctrl+E"));
+            }
+            if !trash && !inside {
                 items.push(("Paste".into(), Act::Paste, "Ctrl+V"));
                 items.push(("New folder".into(), Act::NewFolder, "Ctrl+Shift+N"));
                 items.push(("New empty file".into(), Act::NewFile, "Ctrl+Alt+N"));
@@ -5196,9 +5656,9 @@ impl App {
                 "Find (empty: the whole name before the extension)"
             },
             if b.regex {
-                "Replace with: {n} {n:03} number, {name} {ext} {date}, $1 a group"
+                "Replace: {n} {n:03:START:STEP} {name} {ext} {date} {taken} {parent}, $1 a group"
             } else {
-                "Replace with: {n} or {n:03} a number, {name} old name, {ext}, {date}"
+                "Replace: {n:03} number ({n:03:10:5} from 10 by 5), {name} {ext} {date} {taken} photo day {parent}"
             },
         ];
         for (k, label) in labels.iter().enumerate() {
@@ -5670,6 +6130,33 @@ fn make_preview(e: &Entry, types: &std::collections::HashMap<String, ()>, max: u
         pv.note = Some("PDF PREVIEW NEEDS POPPLER-UTILS".into());
         return pv;
     }
+    if crate::archive::is_archive(&e.name) {
+        // What is inside, without unpacking: the listing.
+        match crate::archive::list(&e.path) {
+            Ok(items) => {
+                let files = items.iter().filter(|i| !i.dir).count();
+                let total: u64 = items.iter().map(|i| i.size).sum();
+                pv.lines.push(format!(
+                    "{files} file{} · {} unpacked · Enter looks inside, Ctrl+E unpacks",
+                    if files == 1 { "" } else { "s" },
+                    dir::human_size(total)
+                ));
+                pv.lines.push(String::new());
+                for it in items.iter().take(300) {
+                    pv.lines.push(if it.dir {
+                        format!("{}/", it.path)
+                    } else {
+                        format!("{}  ({})", it.path, dir::human_size(it.size))
+                    });
+                }
+                if items.len() > 300 {
+                    pv.lines.push(format!("… and {} more", items.len() - 300));
+                }
+            }
+            Err(err) => pv.note = Some(format!("CANNOT READ: {}", err.to_uppercase())),
+        }
+        return pv;
+    }
     // Text: the start of the file, when it has no NUL bytes.
     let texty = e.mime.starts_with("text/")
         || [
@@ -5712,6 +6199,13 @@ impl App {
         let login = uri.is_some() && note.is_some();
         let uri = uri.unwrap_or_else(|| "sftp://".into());
         let user = std::env::var("USER").unwrap_or_default();
+        let servers = if login {
+            Vec::new()
+        } else {
+            crate::remote::servers()
+        };
+        // After "the server wants a login" the box keeps its answer.
+        let keep = self.bookmark_after.is_some();
         self.connect = Some(ConnectForm {
             uri: crate::edit::LineEdit::new(&uri),
             user: crate::edit::LineEdit::new(&user),
@@ -5719,16 +6213,64 @@ impl App {
             field: if login { 2 } else { 0 },
             login,
             note,
+            servers,
+            pick: None,
+            keep,
         });
         self.dirty = true;
     }
 
-    fn connect_key(&mut self, sym: u32, ctrl: bool, shift: bool) {
+    /// Take server `i` of the Connect form into its address field.
+    fn pick_server(&mut self, i: usize) {
+        if let Some(f) = self.connect.as_mut() {
+            if let Some(sv) = f.servers.get(i) {
+                f.pick = Some(i);
+                f.uri = crate::edit::LineEdit::new(&sv.uri);
+                f.field = 0;
+                f.note = None;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn connect_now(&mut self) {
+        let Some(f) = self.connect.as_mut() else {
+            return;
+        };
+        let uri = f.uri.text.trim().to_string();
+        if !uri.contains("://") || uri.ends_with("://") {
+            f.note =
+                Some("Type an address like sftp://host, ftp://host or smb://host/share".into());
+            self.dirty = true;
+            return;
+        }
+        let login = f.login.then(|| (f.user.text.clone(), f.pass.text.clone()));
+        self.bookmark_after = f.keep.then(|| uri.clone());
+        self.connect = None;
+        self.submit(crate::ops::Job::Connect { uri, login });
+    }
+
+    fn connect_key(&mut self, sym: u32, ctrl: bool, shift: bool, alt: bool) {
         let ch = keysym_char(sym);
         let Some(f) = self.connect.as_mut() else {
             return;
         };
         self.dirty = true;
+        if alt && matches!(ch, Some('b') | Some('B')) {
+            f.keep = !f.keep;
+            return;
+        }
+        // Up and Down pick a server into the address.
+        if f.field == 0 && !f.servers.is_empty() && (sym == 0xff52 || sym == 0xff54) {
+            let n = f.servers.len().min(CONNECT_ROWS);
+            let i = match (f.pick, sym == 0xff54) {
+                (None, true) => 0,
+                (None, false) => n - 1,
+                (Some(i), true) => (i + 1) % n,
+                (Some(i), false) => (i + n - 1) % n,
+            };
+            return self.pick_server(i);
+        }
         let fields = if f.login { 3 } else { 1 };
         let ed = match f.field {
             0 => &mut f.uri,
@@ -5757,18 +6299,7 @@ impl App {
                     };
                 }
             }
-            EditKey::Commit => {
-                let uri = f.uri.text.trim().to_string();
-                if !uri.contains("://") || uri.ends_with("://") {
-                    f.note = Some(
-                        "Type an address like sftp://host, ftp://host or smb://host/share".into(),
-                    );
-                } else {
-                    let login = f.login.then(|| (f.user.text.clone(), f.pass.text.clone()));
-                    self.connect = None;
-                    self.submit(crate::ops::Job::Connect { uri, login });
-                }
-            }
+            EditKey::Commit => self.connect_now(),
             // A password is never copied out of its field.
             EditKey::Copy | EditKey::Cut if f.field == 2 => {}
             EditKey::Copy => {
@@ -5791,23 +6322,39 @@ impl App {
         };
         let p = self.p;
         let (font, small, pad) = (self.m.font, self.m.small, self.m.pad);
-        let (eds, field, login, note) = (
+        let (eds, field, login, note, keep, pick) = (
             [f.uri.clone(), f.user.clone(), masked(&f.pass)],
             f.field,
             f.login,
             f.note.clone(),
+            f.keep,
+            f.pick,
         );
+        let servers: Vec<crate::remote::Server> =
+            f.servers.iter().take(CONNECT_ROWS).cloned().collect();
         let w = (self.cv.tile.w * 2 / 3)
-            .clamp((380.0 * self.m.s) as i32, (640.0 * self.m.s) as i32)
+            .clamp((420.0 * self.m.s) as i32, (680.0 * self.m.s) as i32)
             .min(self.cv.tile.w - 2 * pad);
         let rows = if login { 3 } else { 1 };
         let field_h = font.height + pad;
+        let row_h = font.height + pad / 2;
+        let list_h = if servers.is_empty() {
+            0
+        } else {
+            small.height + pad / 2 + servers.len() as i32 * row_h + pad
+        };
         let h = 4 * pad
             + font.height
             + rows * (field_h + small.height + pad)
-            + 2 * small.height
-            + 2 * pad;
-        let r = Rect::new((self.cv.tile.w - w) / 2, (self.cv.tile.h - h) / 3, w, h);
+            + list_h
+            + 3 * small.height
+            + 3 * pad;
+        let r = Rect::new(
+            (self.cv.tile.w - w) / 2,
+            ((self.cv.tile.h - h) / 3).max(pad),
+            w,
+            h,
+        );
         self.cv.tint(
             Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
             p.background,
@@ -5841,8 +6388,85 @@ impl App {
             self.draw_edit(FieldId::Connect(k), (fr, fr.shrink(1)), &eds[k], k == field);
             y += field_h + pad;
         }
-        let hint =
-            note.unwrap_or_else(|| "sftp://host  ftp://host  smb://host/share  davs://host".into());
+        if !servers.is_empty() {
+            self.text.draw(
+                &mut self.cv,
+                r.x + 2 * pad,
+                y,
+                "Servers (Up and Down, or a click; a double-click connects)",
+                small,
+                p.muted,
+            );
+            y += small.height + pad / 2;
+            for (k, sv) in servers.iter().enumerate() {
+                let rr = Rect::new(r.x + 2 * pad, y, r.w - 4 * pad, row_h);
+                if pick == Some(k) {
+                    self.cv.fill(rr, p.selected);
+                }
+                let ty = y + (row_h - font.height) / 2;
+                // A dot: green-ish accent when Tailscale sees it online,
+                // the warning colour when it is offline.
+                let dot = (font.height / 3).max(4);
+                let dr = Rect::new(rr.x + pad / 2, y + (row_h - dot) / 2, dot, dot);
+                match sv.online {
+                    Some(true) => self.cv.fill(dr, p.accent),
+                    Some(false) => self.cv.frame(dr, p.warning, 1),
+                    None => {}
+                }
+                let nx = rr.x + pad + dot;
+                let name = self.text.ellipsize(&sv.name, font, rr.w / 2);
+                let name_w = self
+                    .text
+                    .draw(&mut self.cv, nx, ty, &name, font, p.foreground);
+                let state = match sv.online {
+                    Some(true) => " · online",
+                    Some(false) => " · offline",
+                    None => "",
+                };
+                let info = format!("{}{state}", sv.note);
+                let iw = self.text.width(&info, small);
+                let ix = (rr.x + rr.w - iw - pad / 2).max(nx + name_w + pad);
+                self.text.draw(
+                    &mut self.cv,
+                    ix,
+                    y + (row_h - small.height) / 2,
+                    &info,
+                    small,
+                    if sv.online == Some(false) {
+                        p.warning
+                    } else {
+                        p.muted
+                    },
+                );
+                self.hits.push((rr, Hit::Server(k)));
+                y += row_h;
+            }
+            y += pad;
+        }
+        // The bookmark box.
+        let bs = small.height;
+        let br = Rect::new(r.x + 2 * pad, y, bs, bs);
+        self.cv.fill(br, p.background);
+        self.cv.frame(br, if keep { p.accent } else { p.border }, 1);
+        if keep {
+            self.cv.fill(br.shrink((bs / 4).max(2)), p.accent);
+        }
+        let kw = self.text.draw(
+            &mut self.cv,
+            br.x + bs + pad / 2,
+            y,
+            "Add to bookmarks in the side panel (Alt+B)",
+            small,
+            p.foreground,
+        );
+        self.hits.push((
+            Rect::new(br.x, br.y, bs + pad / 2 + kw, bs),
+            Hit::ServerKeep,
+        ));
+        y += small.height + pad;
+        let hint = note.unwrap_or_else(|| {
+            "sftp://host  sftp://host/folder  smb://host/share  ftp://host  davs://host".into()
+        });
         let hint = self.text.ellipsize(&hint, small, r.w - 4 * pad);
         self.text.draw(
             &mut self.cv,
@@ -5850,7 +6474,11 @@ impl App {
             y,
             &hint,
             small,
-            if login { p.warning } else { p.muted },
+            if login || hint.contains("does not") || hint.contains("not known") {
+                p.warning
+            } else {
+                p.muted
+            },
         );
         y += small.height + pad / 2;
         let keys = if login {
@@ -5860,6 +6488,201 @@ impl App {
         };
         self.text
             .draw(&mut self.cv, r.x + 2 * pad, y, keys, small, p.muted);
+    }
+
+    fn start_pack(&mut self, paths: Vec<PathBuf>) {
+        let formats = crate::archive::pack_formats();
+        if formats.is_empty() {
+            self.flash_error("No packing tool here (zip, tar or 7-Zip)".into());
+            return;
+        }
+        let here = self.tab().path.clone();
+        let base = if paths.len() == 1 {
+            let n = paths[0]
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            crate::ops::split_ext(&n, paths[0].is_dir()).0
+        } else {
+            here.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "archive".into())
+        };
+        let format = formats
+            .iter()
+            .position(|f| f.0 == ".tar.zst")
+            .or_else(|| formats.iter().position(|f| f.0 == ".tar.gz"))
+            .unwrap_or(0);
+        self.pack = Some(PackForm {
+            paths,
+            name: crate::edit::LineEdit::selecting(&base, 0, base.len()),
+            formats,
+            format,
+        });
+        self.dirty = true;
+    }
+
+    fn pack_key(&mut self, sym: u32, ctrl: bool, shift: bool, alt: bool) {
+        let ch = keysym_char(sym);
+        let Some(f) = self.pack.as_mut() else {
+            return;
+        };
+        self.dirty = true;
+        let n = f.formats.len();
+        // Up and Down (or Alt+Left and Alt+Right) choose the format.
+        if sym == 0xff52 || (alt && sym == 0xff51) {
+            f.format = (f.format + n - 1) % n;
+            return;
+        }
+        if sym == 0xff54 || (alt && sym == 0xff53) {
+            f.format = (f.format + 1) % n;
+            return;
+        }
+        match f.name.key(sym, ctrl, shift, ch) {
+            EditKey::Cancel => self.pack = None,
+            EditKey::Next(back) => {
+                f.format = if back {
+                    (f.format + n - 1) % n
+                } else {
+                    (f.format + 1) % n
+                };
+            }
+            EditKey::Commit => {
+                let name = crate::edit::one_line(f.name.text.trim(), true);
+                if name.is_empty() {
+                    return;
+                }
+                let ext = f.formats[f.format].0;
+                let Some(f) = self.pack.take() else { return };
+                let here = f
+                    .paths
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.tab().path.clone());
+                let out = crate::ops::free_name(&here, Path::new(&format!("{name}{ext}")));
+                self.submit(crate::ops::Job::Compress {
+                    paths: f.paths,
+                    out,
+                });
+            }
+            EditKey::Copy => {
+                let s = f.name.selected().to_string();
+                self.copy_text(s);
+            }
+            EditKey::Cut => {
+                if let Some(s) = f.name.cut() {
+                    self.copy_text(s);
+                }
+            }
+            EditKey::Paste => self.paste_text(),
+            EditKey::Edited | EditKey::Ignored => {}
+        }
+    }
+
+    fn draw_pack(&mut self) {
+        let Some(f) = self.pack.as_ref() else {
+            return;
+        };
+        let p = self.p;
+        let (font, small, pad) = (self.m.font, self.m.small, self.m.pad);
+        let (ed, formats, format, count) =
+            (f.name.clone(), f.formats.clone(), f.format, f.paths.len());
+        let w = (self.cv.tile.w / 2)
+            .clamp((380.0 * self.m.s) as i32, (560.0 * self.m.s) as i32)
+            .min(self.cv.tile.w - 2 * pad);
+        let field_h = font.height + pad;
+        let row_h = font.height + pad / 2;
+        let h = 4 * pad
+            + font.height
+            + small.height
+            + field_h
+            + 2 * pad
+            + formats.len() as i32 * row_h
+            + small.height
+            + 2 * pad;
+        let r = Rect::new((self.cv.tile.w - w) / 2, (self.cv.tile.h - h) / 3, w, h);
+        self.cv.tint(
+            Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h),
+            p.background,
+            140,
+        );
+        let sh = (4.0 * self.m.s) as i32;
+        self.cv
+            .tint(Rect::new(r.x + sh, r.y + sh, r.w, r.h), 0x000000, 120);
+        self.cv.fill(r, p.surface);
+        self.cv.frame(r, p.accent, 1);
+        let mut y = r.y + 2 * pad;
+        crate::logo::word(
+            &mut self.cv,
+            r.x + 2 * pad,
+            y,
+            "PACK",
+            (2.0 * self.m.s).round().max(2.0) as i32,
+            p.accent,
+            None,
+        );
+        y += font.height + pad;
+        let what = format!(
+            "{count} item{} into the archive named",
+            if count == 1 { "" } else { "s" }
+        );
+        self.text
+            .draw(&mut self.cv, r.x + 2 * pad, y, &what, small, p.muted);
+        y += small.height + pad / 3;
+        let ext = formats[format].0;
+        let ew = self.text.width(ext, font);
+        let fr = Rect::new(r.x + 2 * pad, y, r.w - 4 * pad - ew - pad / 2, field_h);
+        self.cv.fill(fr, p.background);
+        self.cv.frame(fr, p.accent, 1);
+        self.draw_edit(FieldId::Pack, (fr, fr.shrink(1)), &ed, true);
+        self.text.draw(
+            &mut self.cv,
+            fr.x + fr.w + pad / 2,
+            y + (field_h - font.height) / 2,
+            ext,
+            font,
+            p.muted,
+        );
+        y += field_h + pad;
+        for (k, (_, label)) in formats.iter().enumerate() {
+            let rr = Rect::new(r.x + 2 * pad, y, r.w - 4 * pad, row_h);
+            let on = k == format;
+            if on {
+                self.cv.fill(rr, p.selected);
+            }
+            let mark = if on { "●" } else { "○" };
+            let mx = rr.x + pad / 2;
+            let ty = y + (row_h - font.height) / 2;
+            let mw = self.text.draw(
+                &mut self.cv,
+                mx,
+                ty,
+                mark,
+                font,
+                if on { p.accent } else { p.muted },
+            );
+            self.text.draw(
+                &mut self.cv,
+                mx + mw + pad / 2,
+                ty,
+                label,
+                font,
+                if on { p.foreground } else { p.muted },
+            );
+            self.hits.push((rr, Hit::PackFormat(k)));
+            y += row_h;
+        }
+        y += pad;
+        self.text.draw(
+            &mut self.cv,
+            r.x + 2 * pad,
+            y,
+            "Enter packs · Up/Down or Tab the format · Esc cancels",
+            small,
+            p.muted,
+        );
     }
 }
 
@@ -6183,6 +7006,78 @@ impl App {
             .insert(path, (self.view, self.zoom, self.sort, self.reverse));
         save_folders(&self.folders);
     }
+}
+
+/// The path bar's parts: a name and the folder a click goes to. A server
+/// starts at its name, an archive at the folder it lies in and its name.
+fn crumbs_for(path: &Path) -> Vec<(String, PathBuf)> {
+    let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
+    let tail = |crumbs: &mut Vec<(String, PathBuf)>, base: &Path| {
+        let mut acc = base.to_path_buf();
+        for c in path
+            .strip_prefix(base)
+            .unwrap_or(Path::new(""))
+            .components()
+        {
+            acc.push(c);
+            crumbs.push((c.as_os_str().to_string_lossy().into_owned(), acc.clone()));
+        }
+    };
+    if let Some(m) = crate::remote::mount_of(path) {
+        crumbs.push((m.label.clone(), m.path.clone()));
+        tail(&mut crumbs, &m.path);
+        return crumbs;
+    }
+    if let Some((root, archive)) = crate::archive::view_of(path) {
+        if let Some(dir) = archive.parent() {
+            crumbs.extend(crumbs_for(dir));
+        }
+        let name = archive
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        crumbs.push((name, root.clone()));
+        tail(&mut crumbs, &root);
+        return crumbs;
+    }
+    let home = theme::home();
+    if path.starts_with(&home) && home != Path::new("/") {
+        crumbs.push(("~".into(), home.clone()));
+        tail(&mut crumbs, &home);
+    } else {
+        crumbs.push(("/".into(), PathBuf::from("/")));
+        tail(&mut crumbs, Path::new("/"));
+    }
+    crumbs
+}
+
+/// Servers listed in the Connect form.
+const CONNECT_ROWS: usize = 8;
+
+/// A folder read that takes this long is said to wait on its server.
+const SLOW_READ: Duration = Duration::from_secs(5);
+
+/// A path as people know it: `~/x`, a server as `niru@host (sftp)/x`, a
+/// folder in an archive as `~/Downloads/photos.zip/x`.
+fn display_path(p: &Path) -> String {
+    if let Some(m) = crate::remote::mount_of(p) {
+        let rest = p.strip_prefix(&m.path).unwrap_or(Path::new(""));
+        return if rest.as_os_str().is_empty() {
+            m.label
+        } else {
+            format!("{}/{}", m.label, rest.display())
+        };
+    }
+    if let Some((root, archive)) = crate::archive::view_of(p) {
+        let rest = p.strip_prefix(&root).unwrap_or(Path::new(""));
+        let a = places::pretty(&archive);
+        return if rest.as_os_str().is_empty() {
+            a
+        } else {
+            format!("{a}/{}", rest.display())
+        };
+    }
+    places::pretty(p)
 }
 
 fn folders_file() -> PathBuf {
@@ -6859,11 +7754,17 @@ impl App {
                 }
             }
             EditKey::Paste => self.paste_text(),
-            EditKey::Next(_) | EditKey::Edited | EditKey::Ignored => {}
+            EditKey::Next(_) => {
+                // Tab: names or the text in the files.
+                self.search_contents = !self.search_contents;
+                self.search_due = Some(Instant::now());
+            }
+            EditKey::Edited | EditKey::Ignored => {}
         }
     }
 
-    /// Search names below the folder on a thread; results stream in.
+    /// Search names (or the text in files) below the folder on a thread;
+    /// results stream in.
     fn start_search(&mut self, q: String) {
         let gen = self
             .search_gen
@@ -6893,7 +7794,16 @@ impl App {
         let wake = self.wake;
         let current = self.search_gen.clone();
         let hidden = self.hidden;
-        let mime = std::sync::Arc::new(Mime::load());
+        let mime = self.mime.clone();
+        let contents = self.search_contents;
+        if contents && self.view != View::List {
+            // Lines of text read best as rows; the folder's own view is
+            // not changed (it comes back with the folder).
+            self.view = View::List;
+            self.thumbs.clear();
+            self.thumb_img.clear();
+            self.layout_only();
+        }
         std::thread::spawn(move || {
             let alive = || current.load(std::sync::atomic::Ordering::Relaxed) == gen;
             let mut stack = vec![root.clone()];
@@ -6914,10 +7824,29 @@ impl App {
                     }
                     let Ok(ft) = e.file_type() else { continue };
                     let p = e.path();
-                    if ft.is_dir() && !ft.is_symlink() {
+                    if ft.is_dir()
+                        && !ft.is_symlink()
+                        && !(contents && crate::grep::skip_dir(&name))
+                    {
                         stack.push(p.clone());
                     }
-                    if crate::filter::matches(&name, &words) {
+                    if contents {
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        let Some(hit) = crate::grep::search_file(&p, &words) else {
+                            continue;
+                        };
+                        if let Ok(mut v) = crate::dir::read_one(&p, &mime) {
+                            let rel = p
+                                .strip_prefix(&root)
+                                .map(|r| r.display().to_string())
+                                .unwrap_or(name);
+                            v.label = crate::grep::label(&rel, &hit);
+                            batch.push(v);
+                            found += 1;
+                        }
+                    } else if crate::filter::matches(&name, &words) {
                         if let Ok(mut v) = crate::dir::read_one(&p, &mime) {
                             v.label = p
                                 .strip_prefix(&root)
@@ -7133,7 +8062,20 @@ impl App {
                 }
             });
             let v = match crate::sha256::file(&path, &done, &stop) {
-                Ok(Some(h)) => Some(Sha::Done(h)),
+                Ok(Some(h)) => {
+                    // A checksum file beside it (SHA256SUMS, NAME.sha256)
+                    // is compared at once.
+                    let check = crate::sha256::expected(&path).map(|(want, file)| {
+                        if want == h {
+                            format!("✓ matches {file}")
+                        } else {
+                            format!(
+                                "✗ DIFFERS from {file}: the file is damaged or not the one listed"
+                            )
+                        }
+                    });
+                    Some(Sha::Done(h, check))
+                }
                 Ok(None) => None,
                 Err(e) => Some(Sha::Failed(format!("could not read it: {e}"))),
             };
@@ -7156,7 +8098,7 @@ impl App {
                     .props
                     .as_ref()
                     .and_then(|pr| pr.sha.lock().ok().map(|g| g.clone()));
-                if let Some(Sha::Done(h)) = sum {
+                if let Some(Sha::Done(h, _)) = sum {
                     self.copy_text(h);
                     if let Some(pr) = self.props.as_mut() {
                         pr.note = Some(("Checksum copied".into(), false));
@@ -7275,8 +8217,12 @@ impl App {
                 let v = match &sha {
                     Sha::Idle => "not computed · S computes".to_string(),
                     Sha::Running => format!("computing… {sha_pct}% · S stops"),
-                    Sha::Done(h) => h.clone(),
+                    Sha::Done(h, _) => h.clone(),
                     Sha::Failed(e) => e.clone(),
+                };
+                let check = match &sha {
+                    Sha::Done(_, c) => c.clone(),
+                    _ => None,
                 };
                 buttons.push((
                     PropsButton::Sha,
@@ -7286,10 +8232,13 @@ impl App {
                         "SHA-256"
                     },
                 ));
-                if matches!(sha, Sha::Done(_)) {
+                if matches!(sha, Sha::Done(..)) {
                     buttons.push((PropsButton::CopySha, "Copy checksum"));
                 }
                 rows.push(("SHA-256".into(), v));
+                if let Some(c) = check {
+                    rows.push(("Check".into(), c));
+                }
             }
         } else {
             title = format!("{} items", paths.len());
@@ -8035,6 +8984,61 @@ impl App {
                 let _ = tx.send(n);
                 crate::ops::poke(wake);
             }
+        });
+    }
+
+    /// Run one of your actions on `files`: in the background (a failure is
+    /// shown with the last line it printed), or in a terminal.
+    fn run_action(&mut self, a: &crate::actions::Action, files: &[PathBuf], dir: &Path) {
+        let lines = a.lines(files, dir);
+        if a.terminal {
+            let script = format!(
+                "{}; echo; printf 'Done. Enter closes. '; read x",
+                lines.join(" && ")
+            );
+            let mut t = crate::theme::configured_terminal(&crate::theme::config_home());
+            t.extend(["-e".into(), "sh".into(), "-c".into(), script]);
+            let args: Vec<&std::ffi::OsStr> = t[1..].iter().map(std::ffi::OsStr::new).collect();
+            spawn(&t[0], &args, Some(dir));
+            return;
+        }
+        let (tx, wake, name, dir) = (
+            self.note_tx.clone(),
+            self.wake,
+            a.name.clone(),
+            dir.to_path_buf(),
+        );
+        self.flash(format!("{name}…"));
+        std::thread::spawn(move || {
+            for line in lines {
+                let out = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&line)
+                    .current_dir(&dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .output();
+                let failed = match out {
+                    Ok(o) if o.status.success() => None,
+                    Ok(o) => Some(
+                        String::from_utf8_lossy(&o.stderr)
+                            .lines()
+                            .rfind(|l| !l.trim().is_empty())
+                            .unwrap_or("failed")
+                            .trim()
+                            .to_string(),
+                    ),
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(e) = failed {
+                    let _ = tx.send((format!("{name}: {e}"), true));
+                    crate::ops::poke(wake);
+                    return;
+                }
+            }
+            let _ = tx.send((format!("{name}: done"), false));
+            crate::ops::poke(wake);
         });
     }
 

@@ -389,6 +389,8 @@ for tool in niruprodrive xdg-email; do
 done
 printf '#!/bin/sh\nif [ "$1" = devices ]; then echo %s; exit 0; fi\necho "$@" >> "%s/nirushare.log"\n' \
   "'[{\"host\": \"laptop\", \"online\": true}, {\"host\": \"desk\", \"online\": true}]'" "$SB" > "$SB/fake/nirushare"
+# No Tailscale devices: the server list holds only the test's own host.
+printf '#!/bin/sh\necho "{}"\n' > "$SB/fake/tailscale"
 chmod +x "$SB/fake/"*
 PATH="$SB/fake:$PATH" NIRUFM_PLACES=1 "$BIN" "$SB/f" 2>"$SB/f.err" &
 F=$!
@@ -515,4 +517,87 @@ sleep 0.6
 grep '^compare ' "$SB/f.err" | tail -1 | grep -q '^compare 0 1$' || fail "compare after the copy: $(grep '^compare' "$SB/f.err" | tail -1)"
 k shift+F3
 echo "compare ok"
+
+# Move across (Shift+F6), with the panes still there.
+echo mv > "$SB/L/mv.txt"
+k F5
+xdotool type --delay 60 "mv.t"; sleep 0.4
+k shift+F6
+sleep 0.6
+[ -f "$SB/R/mv.txt" ] && [ ! -e "$SB/L/mv.txt" ] || fail "move across: $(ls "$SB/L") / $(ls "$SB/R")"
+k Escape F3
+echo "move across ok"
+
+# Archives: Enter looks inside (read only), Ctrl+E unpacks, Backspace goes
+# back to the archive's folder; Pack as… makes another format.
+mkdir -p "$SB/z/src/inner"
+echo a > "$SB/z/src/inner/a.txt"; echo b > "$SB/z/src/b.txt"
+(cd "$SB/z/src" && tar -czf ../pack.tar.gz inner b.txt)
+rm -r "$SB/z/src"
+printf 'title\nwe meet at midsommar by the lake\nnothing\n' > "$SB/z/notes.md"
+echo data > "$SB/z/x.iso"
+echo "$(sha256sum "$SB/z/x.iso" | cut -d' ' -f1)  x.iso" > "$SB/z/SHA256SUMS"
+k ctrl+l ctrl+a
+xdotool type --delay 30 "$SB/z"
+k Return
+xdotool type --delay 60 "pack"; sleep 0.3
+k Return
+sleep 1.2
+fstate | grep -q "selected 2 dir $XDG_CACHE_HOME/nirufm/archives/" || fail "look inside: $(fstate)"
+k ctrl+shift+n
+grep '^message ' "$SB/f.err" | tail -1 | grep -q 'cannot be changed' || fail "a new folder in an archive: $(grep '^message' "$SB/f.err" | tail -1)"
+k ctrl+e
+sleep 1
+[ "$(cat "$SB/z/pack/inner/a.txt")" = a ] || fail "unpack from inside: $(ls -R "$SB/z")"
+k BackSpace
+fstate | grep -q "dir $SB/z\$" || fail "up from an archive: $(fstate)"
+xdotool type --delay 60 "notes"; sleep 0.3
+menu_click "Pack as…"
+grep '^pack ' "$SB/f.err" | tail -1 | grep -q '^pack notes ' || fail "pack dialog: $(grep '^pack ' "$SB/f.err" | tail -1)"
+xdotool type --delay 40 "bundle"
+k Return
+sleep 1
+ls "$SB/z"/bundle.* >/dev/null 2>&1 || fail "pack as: $(ls "$SB/z")"
+k Escape
+echo "archives ok"
+
+# Searching the text in files (Ctrl+Shift+F); Tab goes back to names.
+k ctrl+shift+f
+xdotool type --delay 40 "MIDSOMMAR lake"
+sleep 1
+grep -q '^item notes.md:2  we meet at midsommar by the lake ' "$SB/f.err" || fail "text search: $(grep '^item' "$SB/f.err" | tail -2)"
+k Tab
+sleep 0.8
+[ "$(shown)" = 0 ] || fail "names search: $(fstate)"
+k Escape
+echo "text search ok"
+
+# Your own menu actions (~/.config/nirufm/actions.toml), quoted for sh.
+mkdir -p "$XDG_CONFIG_HOME/nirufm"
+printf '[[action]]\nname = "Note it"\ncommand = "echo %%f >> %s/act.log"\nextensions = ["md"]\n' "$SB" > "$XDG_CONFIG_HOME/nirufm/actions.toml"
+xdotool type --delay 60 "notes"; sleep 0.3
+menu_click "Note it"
+sleep 0.5
+grep -qx "$SB/z/notes.md" "$SB/act.log" || fail "user action: $(cat "$SB/act.log" 2>&1)"
+k Escape
+echo "user actions ok"
+
+# The checksum is checked against SHA256SUMS beside the file.
+xdotool type --delay 60 "x.iso"; sleep 0.3
+k alt+Return s
+sleep 0.6
+grep -q '^propscheck ✓ matches SHA256SUMS$' "$SB/f.err" || fail "checksum file: $(grep '^props' "$SB/f.err" | tail -2)"
+k Escape Escape
+echo "checksum file ok"
+
+# Servers: ~/.ssh/config hosts are offered; an address nothing answers
+# on is told at once.
+mkdir -p "$HOME/.ssh"
+printf 'Host testbox\n  HostName 127.0.0.1\n  Port 1\n' > "$HOME/.ssh/config"
+k ctrl+k
+grep -q '^server testbox sftp://testbox SSH$' "$SB/f.err" || fail "server list: $(grep '^server' "$SB/f.err" | tail -2)"
+k Down Return
+sleep 1.5
+grep '^message ' "$SB/f.err" | tail -1 | grep -q 'nothing answers on port 1' || fail "offline server: $(grep '^message' "$SB/f.err" | tail -1)"
+echo "servers ok"
 echo "PASS"

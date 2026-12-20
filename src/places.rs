@@ -114,11 +114,8 @@ pub fn places() -> Vec<Place> {
             pl.icon = "folder-remote";
             pl.mounted = false;
             // A server bookmark that is connected opens its folder.
-            if let Some(m) = crate::remote::mounted()
-                .into_iter()
-                .find(|m| b.uri.starts_with(&m.uri))
-            {
-                pl.path = m.path;
+            if let Some(local) = crate::remote::local_for_uri(&b.uri) {
+                pl.path = local;
                 pl.mounted = true;
             }
         }

@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.13.0 (2026-12-20)
+
+Servers, archives, two panes and search grow up.
+
+- **Servers in a few keys.** Ctrl+K (or "Connect to server…") lists the
+  servers to pick: the ones connected to lately, the hosts of
+  `~/.ssh/config` and the devices of your Tailscale network (such as
+  `yggdrasil` or `macmini`), each with Tailscale's online or offline mark.
+  Up and Down (or a click) take one into the address, Enter or a
+  double-click connects. SFTP goes through your own SSH config, keys and
+  agent, exactly as `ssh HOST` in a terminal; SMB shares (`smb://host/share`)
+  ask for a login when the server wants one. "Add to bookmarks" (Alt+B)
+  keeps the server in the side panel once connected.
+- **Addresses with a folder** (`sftp://yggdrasil/srv/media`,
+  `smb://nas/music/rock`) open that folder, and Ctrl+D in a folder on a
+  server bookmarks its address, so the bookmark connects again when the
+  server is not mounted.
+- **Offline servers are told at once.** Before mounting, NIRUFM checks that
+  the server answers (following `~/.ssh/config` aliases; a jump host is
+  left to SSH) and says in plain words whether the name is unknown, the
+  machine is off or asleep, or the service does not answer, instead of
+  waiting for gio's long time-outs. A folder on a server is read off the
+  window's thread: the window never freezes, it shows "Reading", then "No
+  answer" with what to do (F5 tries again, the side panel disconnects).
+  inotify and the free-space line, which could wait on a lost server, are
+  skipped there.
+- **Server and archive names in the path bar and title:** `niru@yggdrasil
+  (sftp) / srv / media` instead of `/run/user/1000/gvfs/sftp:host=...`;
+  Backspace at the top of a server stays there.
+- **Look inside archives.** Enter (or "Look inside") on a zip, 7z, rar,
+  iso or tar (gz, bz2, xz, zst) opens it like a folder, read only: preview,
+  gallery, copy out, drag out and F6 to the other pane all work. The path
+  bar shows `Downloads / photos.zip / sub`; Backspace at its top goes back
+  to the archive with it chosen. Ctrl+E (or "Unpack the whole archive")
+  unpacks it beside the archive. Space on an archive previews its listing
+  (files, unpacked size) without unpacking. Up to 4 GB unpacked; the look
+  is unpacked into `~/.cache/nirufm/archives` and removed when NIRUFM
+  closes (leftovers after a day).
+- **Pack as…** a dialog with the name and the format: zip, tar.gz, tar.xz,
+  tar.zst (the default, small and fast) and 7z (with 7-Zip). Packing and
+  unpacking use 7-Zip when there is no bsdtar, so 7z works on every NIRUX
+  machine; `.zst` single files and `.tar.zst` unpack too.
+- **Two panes:** Shift+F6 moves the selection to the other pane (F6
+  copies), and the menu offers copy, move and "Unpack to the other pane".
+- **Search the text in files:** Ctrl+Shift+F, or Tab in the search field
+  (Ctrl+F) to switch between names and text. Like the name search, case
+  and accents do not matter and every word must be on the same line; each
+  hit is listed as `folder/file:LINE  the line` with how many more lines
+  match. Binary files, files over 50 MB and `.git`, `node_modules` and
+  `target` are skipped.
+- **Batch rename:** counters with a start and a step (`{n:03:10:5}` gives
+  010, 015, 020; `{n::7}` counts from 7), `{taken}` the day a photo was
+  taken (EXIF, else the file's day) and `{parent}` the folder's name.
+- **Your own menu actions** in `~/.config/nirufm/actions.toml`: a name, a
+  command with `%f` (each file), `%F` (all), `%n` (without extension) and
+  `%d` (the folder), all quoted for the shell, and `types` (MIME, such as
+  `audio/*`) or `extensions` to say where they show; `multiple`,
+  `folders` and `terminal` (run in a terminal to see the output). A
+  failure shows the last line the command printed.
+- **Checksum check:** the SHA-256 in Properties is compared with a
+  checksum file beside it (`SHA256SUMS`, `NAME.sha256`, GNU or BSD form)
+  and says "✓ matches" or "✗ DIFFERS".
+
 ## 0.12.0 (2026-12-20)
 
 - **Pictures and PDFs in the menu**, through NIRUEDITVIEW 0.7.0 when it is

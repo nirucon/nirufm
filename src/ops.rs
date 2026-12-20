@@ -44,6 +44,10 @@ pub enum Job {
         paths: Vec<PathBuf>,
         out: PathBuf,
     },
+    /// Unpack an archive into the cache to look inside it.
+    Browse {
+        archive: PathBuf,
+    },
     Mount {
         dev: String,
     },
@@ -73,6 +77,7 @@ impl Job {
             Job::Restore { .. } => "Restoring",
             Job::Extract { .. } => "Unpacking",
             Job::Compress { .. } => "Packing",
+            Job::Browse { .. } => "Opening the archive",
             Job::Mount { .. } => "Mounting",
             Job::Eject { .. } => "Ejecting",
             Job::Connect { .. } => "Connecting",
@@ -207,7 +212,10 @@ pub fn start(out: Sender<Msg>, wake: i32) -> Worker {
                 all_files: None,
                 all_dirs: None,
             };
-            let mount = matches!(job, Job::Mount { .. } | Job::Connect { .. });
+            let mount = matches!(
+                job,
+                Job::Mount { .. } | Job::Connect { .. } | Job::Browse { .. }
+            );
             let wants_login = match &job {
                 Job::Connect { uri, .. } => Some(uri.clone()),
                 _ => None,
@@ -362,6 +370,23 @@ impl Run<'_> {
                 Err(e) => {
                     self.fail(&archive, e);
                     ("Unpacking failed".into(), None, Vec::new())
+                }
+            },
+            Job::Browse { archive } => match crate::archive::open_view(&archive) {
+                Ok(dir) => {
+                    let name = archive
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (
+                        format!("Inside {name}: read only, Ctrl+E unpacks it"),
+                        None,
+                        vec![dir],
+                    )
+                }
+                Err(e) => {
+                    self.fail(&archive, e);
+                    ("Could not look inside".into(), None, Vec::new())
                 }
             },
             Job::Mount { dev } => match crate::devices::mount(&dev) {

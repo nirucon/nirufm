@@ -1,4 +1,5 @@
 //! NIRUFM: a fast, light file manager for the NIRU suite.
+mod actions;
 mod app;
 mod apps;
 mod archive;
@@ -11,7 +12,9 @@ mod edit;
 mod exif;
 mod filter;
 mod glyphs;
+mod grep;
 mod icons;
+mod json;
 mod keys;
 mod logo;
 mod mime;
@@ -43,6 +46,8 @@ Keys: Enter open · Backspace up · Alt+Left/Right back/forward
       Ctrl+Z undo · Ctrl+Shift+Z redo · type to filter (Esc clears)
       F2 rename (several: pattern, regex, case) · Alt+S folder size
       F3 two panes · Shift+F3 compare them · F6 copy to the other pane
+      Shift+F6 move to the other pane · Ctrl+Shift+F search the text in files
+      Enter on an archive: look inside · Ctrl+E unpack · Ctrl+K servers
 Mouse: double-click open · middle-click folder or place: new tab
        middle-click a tab: close · back/forward buttons";
 
