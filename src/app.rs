@@ -547,6 +547,12 @@ enum Act {
     ProtonUpload,
     ProtonLink,
     Mail,
+    /// NIRUEDITVIEW's batch panel for the pictures chosen.
+    BatchPictures,
+    /// One PDF of the pictures chosen (NIRUEDITVIEW).
+    PicturesToPdf,
+    /// A searchable copy of a scanned PDF (NIRUEDITVIEW, Tesseract).
+    PdfOcr,
     /// The size of folders, counted in the properties sheet.
     FolderSize,
     /// Compare the two panes, or stop comparing.
@@ -3931,6 +3937,29 @@ impl App {
                     None => self.flash_error("No mail program (xdg-email or Thunderbird)".into()),
                 }
             }
+            Act::BatchPictures => {
+                let mut args: Vec<std::ffi::OsString> = vec!["--batch".into()];
+                args.extend(sel.iter().map(|p| p.as_os_str().to_os_string()));
+                let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+                spawn("nirueditview", &args, None);
+                self.flash("Opening the batch in NIRUEDITVIEW".into());
+            }
+            Act::PicturesToPdf => {
+                let (cmd, args) = crate::sendto::pictures_to_pdf(&sel);
+                self.run_for_menu(cmd, args, Some("The PDF is made"));
+                self.flash("Making a PDF…".into());
+            }
+            Act::PdfOcr => {
+                if let Some(p) = sel.first() {
+                    let (cmd, args) = crate::sendto::pdf_ocr(p);
+                    self.run_for_menu(
+                        cmd,
+                        args,
+                        Some("A searchable copy is made (-searchable.pdf)"),
+                    );
+                    self.flash("Reading the text (OCR)…".into());
+                }
+            }
             Act::FolderSize => self.folder_size(),
             Act::Compare => self.toggle_compare(),
             Act::CopyAcross => {
@@ -4762,6 +4791,29 @@ impl App {
                 items.push(("Delete permanently".into(), Act::Delete, "Shift+Del"));
                 if sel.len() == 1 && mimes_image(&self.mime, &sel[0]) {
                     items.push(("Set as wallpaper".into(), Act::Wallpaper, "W in gallery"));
+                }
+                if crate::archive::have("nirueditview") {
+                    let pictures = sel
+                        .iter()
+                        .all(|p| p.is_file() && mimes_image(&self.mime, p));
+                    if pictures {
+                        items.push((
+                            "Batch edit pictures…".into(),
+                            Act::BatchPictures,
+                            "NIRUEDITVIEW",
+                        ));
+                        items.push((
+                            "Make one PDF of them".into(),
+                            Act::PicturesToPdf,
+                            "NIRUEDITVIEW",
+                        ));
+                    }
+                    let pdfs = sel.iter().all(|p| {
+                        p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                    });
+                    if pdfs && sel.len() == 1 {
+                        items.push(("Make searchable (OCR)".into(), Act::PdfOcr, "NIRUEDITVIEW"));
+                    }
                 }
                 self.menu_hosts = self
                     .share_hosts

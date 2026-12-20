@@ -46,6 +46,18 @@ pub fn proton_link(path: &Path) -> Command {
     ("niruprodrive", vec!["link".into(), path.into()])
 }
 
+/// `nirueditview topdf PICTURE...`: one PDF beside the first picture.
+pub fn pictures_to_pdf(files: &[PathBuf]) -> Command {
+    let mut a: Vec<OsString> = vec!["topdf".into()];
+    a.extend(files.iter().map(OsString::from));
+    ("nirueditview", a)
+}
+
+/// `nirueditview ocr FILE.pdf`: a searchable copy beside it.
+pub fn pdf_ocr(file: &Path) -> Command {
+    ("nirueditview", vec!["ocr".into(), file.into()])
+}
+
 /// A new mail with `files` attached: through `xdg-email` (the desktop's
 /// mail program) when there is one, else Thunderbird's compose window.
 pub fn mail(files: &[PathBuf], xdg_email: bool, thunderbird: bool) -> Option<Command> {

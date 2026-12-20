@@ -125,6 +125,11 @@ Measured on the same machine in the same X server (Debian 13). A folder of
   (when `niruprodrive` is installed: send the files or copy a public link)
   and a new mail with the files attached (`xdg-email`, or Thunderbird).
   Each entry shows only when its program is there.
+- **Pictures and PDFs** in the menu, through NIRUEDITVIEW when it is
+  installed: "Batch edit pictures…" opens its batch panel for the pictures
+  chosen (resize, convert, rename, leave out the location, upright), "Make
+  one PDF of them" puts the pictures in one PDF beside them, and "Make
+  searchable (OCR)" writes a searchable copy of a scanned PDF.
 - Also a sound when a long copy ends, and the key sheet on F1 or `?`.
 
 ## Using it

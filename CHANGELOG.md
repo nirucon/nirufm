@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.0 (2026-12-20)
+
+- **Pictures and PDFs in the menu**, through NIRUEDITVIEW 0.7.0 when it is
+  installed: "Batch edit pictures…" (NIRUEDITVIEW's batch panel for the
+  pictures chosen), "Make one PDF of them" (`nirueditview topdf`) and, on a
+  PDF, "Make searchable (OCR)" (`nirueditview ocr`). The originals are never
+  changed; the results are new files beside them.
+
 ## 0.11.0 (2026-12-12)
 
 Nirufont is NIRUFM's font, with the old fonts as fallback. Built on NIRUKIT
