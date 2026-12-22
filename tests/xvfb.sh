@@ -7,8 +7,10 @@ set -eu
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 SB=$(mktemp -d)
 PIDS=""
-cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null || true; done; if [ -n "${KEEP:-}" ]; then echo "sandbox $SB"; else rm -rf "$SB"; fi; }
-trap cleanup EXIT INT TERM
+cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null || true; done; if [ -n "${KEEP:-}" ]; then echo "sandbox $SB"; else rm -rf "$SB" 2>/dev/null || true; fi; }
+# The test's own result is the exit status, whatever the cleanup meets.
+trap 'rc=$?; cleanup; exit $rc' EXIT
+trap 'exit 1' INT TERM
 export HOME=$SB/home XDG_DATA_HOME=$SB/data XDG_CONFIG_HOME=$SB/config XDG_CACHE_HOME=$SB/cache
 mkdir -p "$HOME" "$SB/a/photos" "$SB/b" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 echo one > "$SB/a/notes.txt"; echo two > "$SB/a/second.txt"
@@ -673,8 +675,8 @@ if command -v sshfs >/dev/null && [ -n "$SFTP" ] && [ -e /dev/fuse ]; then
   if sshfs -o ssh_command="$H/ssh" "x:$H/src" "$H/mnt" 2>/dev/null; then
     SPID=$(pgrep -n -f "^$SFTP")
     kill -STOP "$SPID"
-    unhang() { kill -CONT "$SPID" 2>/dev/null; fusermount -u "$H/mnt" 2>/dev/null || fusermount3 -u "$H/mnt" 2>/dev/null || true; }
-    trap 'unhang; cleanup' EXIT INT TERM
+    unhang() { kill -CONT "$SPID" 2>/dev/null; fusermount -uz "$H/mnt" 2>/dev/null || fusermount3 -uz "$H/mnt" 2>/dev/null || true; }
+    trap 'rc=$?; unhang; cleanup; exit $rc' EXIT
     M=$H/mnt/photos
     mkdir -p "$XDG_CONFIG_HOME/nirux" "$XDG_DATA_HOME" "$HOME/.local/state/nirufm"
     printf '[media]\nserver = "testserver"\nmount = "%s"\n' "$H/mnt" > "$XDG_CONFIG_HOME/nirux/media.toml"
