@@ -213,6 +213,10 @@ fn scan_dir(dir: &Path, o: &Opts, st: &Stats, jobs: &mut Vec<Job>) {
     let mut keep: HashSet<String> = HashSet::new();
     for e in rd.flatten() {
         let name = e.file_name();
+        // macOS resource forks ("._NAME", AppleDouble) are not pictures.
+        if name.as_encoded_bytes().starts_with(b"._") {
+            continue;
+        }
         // Names that are not UTF-8 still get thumbnails, named by their bytes.
         let Some(mime) = mime_of(&name.to_string_lossy()) else {
             continue;
@@ -312,6 +316,11 @@ fn decode(path: &Path, mime: &str, want: u32) -> Result<(DynamicImage, u32, u32)
             return Ok(r);
         }
     }
+    // Camera raw files (Canon CR2, Nikon NEF and other TIFF-based ones, often
+    // under a .jpg name) carry a full-size JPEG preview.
+    if let Ok(r) = decode_raw_preview(path, want) {
+        return Ok(r);
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -361,6 +370,82 @@ fn decode_jpeg(path: &Path, want: u32) -> Result<(DynamicImage, u32, u32), Strin
         .unwrap_or(Orientation::NoTransforms);
     let mut img = img;
     img.apply_orientation(orientation);
+    Ok((img, w, h))
+}
+
+/// The JPEG preview of a TIFF-based camera raw file: IFD0's strip (CR2) or
+/// its JPEGInterchangeFormat, turned by IFD0's orientation.
+fn decode_raw_preview(path: &Path, want: u32) -> Result<(DynamicImage, u32, u32), String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let le = match data.get(..4) {
+        Some(b"II*\0") => true,
+        Some(b"MM\0*") => false,
+        _ => return Err("not a TIFF-based file".into()),
+    };
+    let u16_at = |i: usize| -> Option<u32> {
+        let s: [u8; 2] = data.get(i..i + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(s)
+        } else {
+            u16::from_be_bytes(s)
+        } as u32)
+    };
+    let u32_at = |i: usize| -> Option<u32> {
+        let s: [u8; 4] = data.get(i..i + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(s)
+        } else {
+            u32::from_be_bytes(s)
+        })
+    };
+    let val = |e: usize| -> Option<u32> {
+        // SHORT values sit in the first two bytes of the value field.
+        if u16_at(e + 2)? == 3 {
+            u16_at(e + 8)
+        } else {
+            u32_at(e + 8)
+        }
+    };
+    let ifd = u32_at(4).ok_or("short file")? as usize;
+    let n = u16_at(ifd).ok_or("short file")? as usize;
+    let (mut off, mut len) = (None, None);
+    for k in 0..n.min(512) {
+        let e = ifd + 2 + k * 12;
+        match u16_at(e).ok_or("short file")? {
+            0x0111 | 0x0201 => off = val(e),
+            0x0117 | 0x0202 => len = val(e),
+            _ => {}
+        }
+    }
+    let (off, len) = (
+        off.ok_or("no preview")? as usize,
+        len.ok_or("no preview")? as usize,
+    );
+    let jpeg = data.get(off..off + len).ok_or("preview out of range")?;
+    if !jpeg.starts_with(&[0xff, 0xd8]) {
+        return Err("preview is not a JPEG".into());
+    }
+    let mut d = jpeg_decoder::Decoder::new(jpeg);
+    d.read_info().map_err(|e| e.to_string())?;
+    let info = d.info().ok_or("no info")?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    let s = want.min(u16::MAX as u32) as u16;
+    let (sw, sh) = d.scale(s, s).map_err(|e| e.to_string())?;
+    let px = d.decode().map_err(|e| e.to_string())?;
+    let mut img = match d.info().ok_or("no info")?.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => DynamicImage::ImageRgb8(
+            image::RgbImage::from_raw(sw as u32, sh as u32, px).ok_or("size")?,
+        ),
+        jpeg_decoder::PixelFormat::L8 => DynamicImage::ImageLuma8(
+            image::GrayImage::from_raw(sw as u32, sh as u32, px).ok_or("size")?,
+        ),
+        _ => return Err("preview pixel format".into()),
+    };
+    if let Some(o) =
+        exif_orientation(&data[..data.len().min(64 * 1024)]).and_then(Orientation::from_exif)
+    {
+        img.apply_orientation(o);
+    }
     Ok((img, w, h))
 }
 
@@ -571,6 +656,39 @@ mod tests {
         ];
         assert_eq!(exif_orientation(&be), Some(3));
         assert_eq!(exif_orientation(b"junk"), None);
+    }
+
+    #[test]
+    fn raw_files_give_their_jpeg_preview() {
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            640,
+            480,
+            image::Rgb([9, 99, 199]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        // II*, IFD0 at 8: StripOffsets (LONG) and StripByteCounts (LONG), then the JPEG.
+        let off = 8 + 2 + 2 * 12 + 4;
+        let mut f = b"II*\0\x08\0\0\0".to_vec();
+        f.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, v) in [(0x0111u16, off as u32), (0x0117, jpeg.len() as u32)] {
+            f.extend_from_slice(&tag.to_le_bytes());
+            f.extend_from_slice(&4u16.to_le_bytes());
+            f.extend_from_slice(&1u32.to_le_bytes());
+            f.extend_from_slice(&v.to_le_bytes());
+        }
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&jpeg);
+        let p = std::env::temp_dir().join(format!("shthumbs-raw-{}.jpg", std::process::id()));
+        std::fs::write(&p, &f).unwrap();
+        let (img, w, h) = decode(&p, "image/jpeg", 256).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!((w, h), (640, 480));
+        assert!(img.width() >= 256 && img.width() <= 640);
     }
 
     #[test]
