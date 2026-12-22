@@ -682,7 +682,7 @@ pub fn same_mount(mount: &str, uri: &str) -> bool {
 /// Whether reading `p` can wait on a network: a server mount (gvfs), sshfs,
 /// NFS or SMB. Such folders are read off the window's thread.
 pub fn is_remote(p: &Path) -> bool {
-    if p.starts_with(gvfs_root()) {
+    if p.starts_with(gvfs_root()) || crate::media::cached().is_some_and(|m| m.holds(p)) {
         return true;
     }
     let text = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
@@ -694,24 +694,32 @@ pub fn is_remote(p: &Path) -> bool {
         };
         let mnt = mnt.replace("\\040", " ");
         if p.starts_with(&mnt) && best.is_none_or(|(len, _)| mnt.len() >= len) {
-            let net = matches!(
-                fs,
-                "nfs"
-                    | "nfs4"
-                    | "cifs"
-                    | "smb3"
-                    | "smbfs"
-                    | "fuse.sshfs"
-                    | "fuse.rclone"
-                    | "fuse.gvfsd-fuse"
-                    | "9p"
-                    | "davfs"
-                    | "fuse.davfs2"
-            );
+            let net = network_fs(fs);
             best = Some((mnt.len(), net));
         }
     }
     best.is_some_and(|(_, net)| net)
+}
+
+/// File systems that may wait on a network (or on an automount that has
+/// still to reach its server): NFS, SMB, FUSE (sshfs, rclone, gvfs...),
+/// 9p, WebDAV and autofs.
+pub fn network_fs(fs: &str) -> bool {
+    matches!(
+        fs,
+        "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "smbfs"
+            | "fuse"
+            | "9p"
+            | "davfs"
+            | "autofs"
+            | "ceph"
+            | "glusterfs"
+            | "afs"
+    ) || fs.starts_with("fuse.")
 }
 
 /// Host aliases from ~/.ssh/config, offered as sftp:// suggestions.
@@ -891,6 +899,24 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("gtk-3.0/bookmarks")).unwrap();
         assert_eq!(text, "sftp://h/c\nfile:///a Alpha one\nfile:///b\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_file_systems_are_known() {
+        for fs in [
+            "nfs4",
+            "nfs",
+            "cifs",
+            "smb3",
+            "autofs",
+            "fuse.sshfs",
+            "fuse.gvfsd-fuse",
+        ] {
+            assert!(network_fs(fs), "{fs}");
+        }
+        for fs in ["ext4", "btrfs", "tmpfs", "fuseblk", "vfat", "overlay"] {
+            assert!(!network_fs(fs), "{fs}");
+        }
     }
 
     #[test]

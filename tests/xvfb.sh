@@ -600,4 +600,65 @@ k Down Return
 sleep 1.5
 grep '^message ' "$SB/f.err" | tail -1 | grep -q 'nothing answers on port 1' || fail "offline server: $(grep '^message' "$SB/f.err" | tail -1)"
 echo "servers ok"
+
+# Photos with shared thumbnails (.sh_thumbnails, as a server makes them):
+# shown as they are, in their own colours, without a thumbnailer and
+# without a file in the personal cache; year and month headings.
+P=$SB/p/photos/2024
+mkdir -p "$P/2024-03" "$P/2024-04"
+python3 - "$P" <<'PY'
+import hashlib, os, struct, sys, zlib
+root = sys.argv[1]
+def chunk(kind, body):
+    c = kind + body
+    return struct.pack(">I", len(body)) + c + struct.pack(">I", zlib.crc32(c) & 0xffffffff)
+def png(path, w, h, rgb, text):
+    raw = b"".join(b"\0" + bytes(rgb) * w for _ in range(h))
+    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    for k, v in text:
+        out += chunk(b"tEXt", k.encode() + b"\0" + v.encode())
+    out += chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    open(path, "wb").write(out)
+colours = {"2024-03": (220, 30, 40), "2024-04": (30, 200, 60)}
+for month, n in (("2024-03", 6), ("2024-04", 2)):
+    d = os.path.join(root, month)
+    for i in range(n):
+        name = "IMG_%04d.jpg" % i
+        f = os.path.join(d, name)
+        open(f, "wb").write(b"not really a jpeg")
+        os.utime(f, (1700000000, 1700000000))
+        md5 = hashlib.md5(name.encode()).hexdigest()
+        for flavour, w in (("normal", 128), ("large", 256), ("x-large", 512)):
+            t = os.path.join(d, ".sh_thumbnails", flavour)
+            os.makedirs(t, exist_ok=True)
+            # The last one has no Thumb::MTime: still valid.
+            text = [("Thumb::URI", name), ("Thumb::Size", "17"), ("Thumb::Mimetype", "image/jpeg")]
+            if i < n - 1:
+                text.append(("Thumb::MTime", "1700000000"))
+            png(os.path.join(t, md5 + ".png"), w, w * 3 // 4, colours[month], text)
+PY
+rm -rf "$XDG_CACHE_HOME/thumbnails"
+# The windows before could cover this one's pictures (no window manager).
+kill $F 2>/dev/null || true
+NIRUFM_PLACES=1 "$BIN" "$P" 2>"$SB/p.err" &
+G=$!
+PIDS="$PIDS $G"
+sleep 1.2
+WG=$(xdotool search --pid "$G" | head -1)
+xdotool windowmove "$WG" 0 0; xdotool windowraise "$WG"; xdotool windowfocus --sync "$WG"; sleep 0.3
+grep '^sections ' "$SB/p.err" | tail -1 | grep -qx 'sections 2024' || fail "year heading: $(grep '^sections' "$SB/p.err" | tail -1)"
+k Return
+sleep 1.5
+grep '^sections ' "$SB/p.err" | tail -1 | grep -qx 'sections March 2024' || fail "month heading: $(grep '^sections' "$SB/p.err" | tail -1)"
+pixel() { import -window root -crop "1x1+$1+$2" -depth 8 txt:- | sed -n 's/.*#\([0-9A-F]\{6\}\).*/\1/p'; }
+xdotool mousemove 1590 790
+sleep 0.5
+for name in IMG_0000.jpg IMG_0005.jpg; do
+  set -- $(grep "^item $name " "$SB/p.err" | tail -1 | awk '{print $3, $4, $5, $6}')
+  [ -n "${4:-}" ] || fail "no item $name"
+  c=$(pixel $(($1 + $3 / 2)) $(($2 + $4 * 2 / 5)))
+  [ "$c" = DC1E28 ] || { import -window root "$SB/shared.png"; fail "shared thumbnail of $name not shown: $c at $1 $2 $3 $4 ($(grep '^state ' "$SB/p.err" | tail -1))"; }
+done
+[ -z "$(find "$XDG_CACHE_HOME/thumbnails" -type f 2>/dev/null)" ] || fail "personal thumbnails made: $(find "$XDG_CACHE_HOME/thumbnails" -type f)"
+echo "shared thumbnails ok"
 echo "PASS"

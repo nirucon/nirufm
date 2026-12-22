@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.14.0 (2026-12-22)
+
+Photos on the home server.
+
+- **Photos on the server in the side panel.** With NIRUX's
+  `~/.config/nirux/media.toml` (`server`, optional `mount` and `photos`)
+  the side panel lists "Photos on SERVER". Drawing the panel never touches
+  the automount; the folder is read off the window's thread when opened,
+  and an offline server shows "No answer". The automount is no longer
+  listed as a drive.
+- **Shared thumbnails.** A folder's `.sh_thumbnails/{normal,large,x-large}`
+  (the freedesktop shared thumbnail repository, named by the MD5 of the
+  file name) is used after your own cache: checked against the file's
+  time when it has `Thumb::MTime`, never written, never copied. Pictures
+  that have one are never thumbnailed here.
+- **Thumbnails on screen first.** Work queued for pictures scrolled away
+  or in a folder left is dropped and asked for again when they come back
+  into view. The `x-large` size (512) is used when pictures are drawn over
+  256 pixels (HiDPI, big zoom), `large` over 128, and a smaller shared
+  size stands in when the bigger one is missing. Any picture type can take
+  a shared thumbnail, even without a system thumbnailer.
+- **Network folders never freeze the window.** Any folder on NFS, SMB,
+  FUSE (sshfs, gvfs, rclone), 9p, WebDAV or an automount is read off the
+  window's thread ("Reading", then "No answer" after 5 seconds), its view
+  is chosen when its items are in (no look inside first), and a failed
+  automount says "The server does not answer. F5 tries again."
+- **Year and month headings** in the icon and thumbnail views for photo
+  trees kept as `YEAR/YEAR-MONTH/` ("2024", "March 2024"), when the items
+  are grouped by them (a month, or a listing by date). Up and Down move
+  across the headings by column.
+- **Gallery:** when the photo was taken (EXIF DateTimeOriginal) and, with
+  GPS tags, where (`57.7089 N, 11.9746 E`, no lookup) in the title row and
+  the info box (I). The next and the previous photo are decoded and fitted
+  to the window on two background threads, most wanted first, so stepping
+  with the arrow keys or the slideshow is instant; at most three photos
+  are kept. A photo still being read from a server shows its thumbnail
+  scaled up, the keys never wait for it, and the slideshow waits for the
+  next photo instead of showing "LOADING". EXIF is no longer read on the
+  window's thread.
+
 ## 0.13.0 (2026-12-20)
 
 Servers, archives, two panes and search grow up.

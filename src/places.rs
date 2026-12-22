@@ -121,7 +121,23 @@ pub fn places() -> Vec<Place> {
         }
         v.push(pl);
     }
-    v.extend(drives());
+    let media = crate::media::load();
+    let mut drives = drives();
+    if let Some(m) = &media {
+        // The server's automount is listed as its photo folders, never as
+        // a drive (opening the drive row would wait for the server).
+        drives.retain(|d| !m.holds(&d.path));
+    }
+    v.extend(drives);
+    if let Some(m) = &media {
+        // Not checked here: looking would start the automount. The folder
+        // is read off the window's thread when it is opened.
+        for (label, path) in m.photo_places() {
+            let mut pl = Place::local(&label, path, "folder-pictures");
+            pl.section = "NETWORK";
+            v.push(pl);
+        }
+    }
     for m in crate::remote::mounted() {
         let mut pl = Place::local(&m.label, m.path, "network-server");
         pl.section = "NETWORK";
@@ -169,10 +185,12 @@ pub fn drives() -> Vec<Place> {
         } else {
             "drive-removable-media"
         };
-        // A plugged-in drive is listed below with its eject button.
+        // A plugged-in drive is listed below with its eject button; an
+        // automount and what it mounted are one row.
         if removable
             .iter()
             .any(|d| d.mount.as_deref() == Some(Path::new(&mnt)))
+            || v.iter().any(|p: &Place| p.path == Path::new(&mnt))
         {
             continue;
         }

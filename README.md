@@ -26,7 +26,9 @@ Measured on the same machine in the same X server (Debian 13). A folder of
   its view, zoom and sort; a folder of photos opens as thumbnails.
 - **Gallery** for photos and films: film strip, slideshow, full screen, zoom
   and pan, turning, EXIF facts, "set as wallpaper", trash. Enter on a photo or
-  Ctrl+G.
+  Ctrl+G. The next and the previous photo are read and fitted to the window
+  in the background, so the arrow keys and the slideshow step at once; a
+  photo still on its way from a server shows its thumbnail meanwhile.
 - **NIRUX icons:** retro pixel icons from
   [NIRUICONS](https://github.com/nirucon/niruicons) for folders, places,
   drives and the common file types, in the colours of the NIRU theme. A theme
@@ -44,7 +46,16 @@ Measured on the same machine in the same X server (Debian 13). A folder of
   pictures.
 - **Preview** with Space: pictures, the first page of a PDF, text.
 - **Thumbnails** through the freedesktop cache and the system's thumbnailers,
-  shared with every other program.
+  shared with every other program. A folder's shared thumbnails
+  (`.sh_thumbnails`, see below) are used as they are. The pictures on
+  screen come first; work for pictures scrolled away is dropped. On HiDPI
+  screens and at big zoom the larger sizes (`large`, `x-large`) are used.
+- **Photos on the home server:** with NIRUX's `~/.config/nirux/media.toml`
+  the side panel lists "Photos on SERVER" (see below). Photo trees kept as
+  `YEAR/YEAR-MONTH/` get year and month headings ("2024", "March 2024") in
+  the icon and thumbnail views. The gallery shows when a photo was taken
+  and, when it has GPS tags, where (as `57.7089 N, 11.9746 E`; nothing is
+  looked up on the internet).
 - **File operations** on a background thread with progress: copy, move,
   trash (freedesktop trash, restorable), delete, undo, redo, rename. A copy
   is written to a partial file first and nothing is overwritten unasked.
@@ -164,6 +175,37 @@ Measured on the same machine in the same X server (Debian 13). A folder of
   one PDF of them" puts the pictures in one PDF beside them, and "Make
   searchable (OCR)" writes a searchable copy of a scanned PDF.
 - Also a sound when a long copy ends, and the key sheet on F1 or `?`.
+
+## Network photo folders and shared thumbnails
+
+Folders on network file systems (NFS, SMB, sshfs and other FUSE mounts,
+gvfs, automounts) are read off the window's thread: the window never
+freezes, it shows "Reading", then "No answer" after 5 seconds, and the
+folder appears when the server answers (an automount may take a while the
+first time). Nothing in them is watched or measured for free space.
+
+NIRUX's `~/.config/nirux/media.toml` names the home server:
+
+```toml
+[media]
+server = "nifelheim"        # empty or missing: nothing is shown
+mount = "/mnt/nifelheim"    # optional; default /mnt/ + the server's name
+photos = ["photos"]         # optional; folders under the mount
+```
+
+Each photos folder is a place in the side panel ("Photos on nifelheim").
+Drawing the side panel never touches the mount; the folder is read when
+you open it, and an offline server shows "No answer".
+
+A server can keep thumbnails beside the photos so no computer has to make
+them: the freedesktop shared thumbnail repository,
+`FOLDER/.sh_thumbnails/{normal,large,x-large}/MD5.png`, where MD5 is the
+MD5 of the file's name (for example `md5("IMG_0001.jpg")`), at most 128,
+256 and 512 pixels. NIRUFM looks in your own thumbnail cache first, then
+there. A shared thumbnail is used when its `Thumb::MTime` matches the
+file's time (or it has none); it is never changed and never copied into
+your cache. Only when a picture has no valid one is a thumbnail made, a
+few at a time, for the pictures on screen.
 
 ## Using it
 

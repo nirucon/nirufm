@@ -68,7 +68,16 @@ struct Tab {
     /// A folder on a server being read off the window's thread: the
     /// read's number and when it started.
     loading: Option<(u64, Instant)>,
+    /// The folder is on a network file system (read off the window's
+    /// thread, thumbnails made sparingly).
+    remote: bool,
+    /// Year and month headings of the grid views, and what they were
+    /// worked out for.
+    sect: std::cell::RefCell<Option<(SectSig, Option<std::rc::Rc<crate::sections::Sections>>)>>,
 }
+
+/// What the headings of a tab depend on: the items shown and the grid.
+type SectSig = (usize, usize, usize, usize, usize, usize, i32, i32, u8);
 
 impl Tab {
     fn new(path: PathBuf) -> Self {
@@ -86,6 +95,8 @@ impl Tab {
             search: None,
             filter: String::new(),
             loading: None,
+            remote: false,
+            sect: std::cell::RefCell::new(None),
         }
     }
     fn entry(&self, i: usize) -> Option<&Entry> {
@@ -254,6 +265,14 @@ pub struct App {
     thumbs: crate::thumbs::Thumbs,
     thumb_types: std::collections::HashMap<String, ()>,
     thumb_img: std::collections::HashMap<PathBuf, Option<std::rc::Rc<crate::canvas::Image>>>,
+    /// Thumbnails still awaited for pictures drawn this frame: queued work
+    /// for any other is dropped (scrolled away), see `Thumbs::focus`.
+    thumb_seen: std::collections::HashSet<PathBuf>,
+    /// Thumbnails asked for and not in yet.
+    thumb_wait: std::collections::HashSet<PathBuf>,
+    /// With NIRUFM_TIMING: when the folder shown was opened, until every
+    /// thumbnail on screen is in.
+    thumbs_since: Option<(Instant, bool)>,
     preview: Option<Preview>,
     preview_tx: std::sync::mpsc::Sender<Preview>,
     preview_rx: std::sync::mpsc::Receiver<Preview>,
@@ -342,8 +361,12 @@ pub struct App {
     searching: bool,
     search_tx: std::sync::mpsc::Sender<(usize, Vec<Entry>, bool)>,
     search_rx: std::sync::mpsc::Receiver<(usize, Vec<Entry>, bool)>,
-    gallery_tx: std::sync::mpsc::Sender<(PathBuf, Option<crate::canvas::Image>)>,
-    gallery_rx: std::sync::mpsc::Receiver<(PathBuf, Option<crate::canvas::Image>)>,
+    gallery_tx: std::sync::mpsc::Sender<GalleryDone>,
+    gallery_rx: std::sync::mpsc::Receiver<GalleryDone>,
+    /// The gallery's photos waiting to be read (its threads start with the
+    /// first gallery).
+    gallery_q: std::sync::Arc<GalleryQueue>,
+    gallery_threads: bool,
     /// Folders on servers read on threads: (read number, result).
     load_tx: std::sync::mpsc::Sender<(u64, Result<Vec<Entry>, String>)>,
     load_rx: std::sync::mpsc::Receiver<(u64, Result<Vec<Entry>, String>)>,
@@ -377,11 +400,60 @@ struct PackForm {
     format: usize,
 }
 
+/// A photo for the gallery to read: decoded at most `max` pixels big, and
+/// fitted to `area` too, so showing it is only a copy.
+struct GalleryJob {
+    entry: Entry,
+    max: u32,
+    area: (i32, i32),
+}
+
+/// A photo read for the gallery, its fitted copy and its EXIF facts.
+struct GalleryDone {
+    path: PathBuf,
+    image: Option<crate::canvas::Image>,
+    fit: Option<crate::canvas::Image>,
+    exif: Option<crate::exif::Exif>,
+}
+
+/// The photos the gallery wants next, most wanted first. Its two threads
+/// take from the front; the window replaces the list as the user moves,
+/// so a slow server is never asked for photos the user has passed.
+#[derive(Default)]
+struct GalleryQueue {
+    jobs: std::sync::Mutex<Vec<GalleryJob>>,
+    /// Paths being read now (not read twice at once).
+    busy: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    ready: std::sync::Condvar,
+}
+
+/// The size a picture `iw` x `ih` is drawn at to fit `aw` x `ah` (never
+/// made larger).
+fn fit_size(iw: i32, ih: i32, aw: i32, ah: i32) -> (i32, i32) {
+    let fit = (aw as f32 / iw.max(1) as f32)
+        .min(ah as f32 / ih.max(1) as f32)
+        .min(1.0);
+    (
+        (iw as f32 * fit).round() as i32,
+        (ih as f32 * fit).round() as i32,
+    )
+}
+
 /// The photo and film viewer.
 struct Gallery {
     items: Vec<Entry>,
     pos: usize,
+    /// Read photos (None: it could not be shown), only the current one and
+    /// its neighbours.
     images: std::collections::HashMap<PathBuf, Option<std::rc::Rc<crate::canvas::Image>>>,
+    /// Photos asked for and not in yet.
+    pending: std::collections::HashSet<PathBuf>,
+    /// Fitted copies made by the reading threads.
+    fits: std::collections::HashMap<PathBuf, std::rc::Rc<crate::canvas::Image>>,
+    /// Bigger thumbnails of the neighbours, shown scaled up while a photo
+    /// on a server is read.
+    raw: std::collections::HashMap<PathBuf, std::rc::Rc<crate::canvas::Image>>,
+    remote: bool,
     fitted: Option<(PathBuf, u8, i32, i32, std::rc::Rc<crate::canvas::Image>)>,
     strip: std::collections::HashMap<PathBuf, Option<std::rc::Rc<crate::canvas::Image>>>,
     exif: std::collections::HashMap<PathBuf, Option<crate::exif::Exif>>,
@@ -789,6 +861,9 @@ impl App {
             thumbs,
             thumb_types,
             thumb_img: std::collections::HashMap::new(),
+            thumb_seen: std::collections::HashSet::new(),
+            thumb_wait: std::collections::HashSet::new(),
+            thumbs_since: None,
             preview: None,
             preview_tx,
             preview_rx,
@@ -847,6 +922,8 @@ impl App {
             search_rx,
             gallery_tx,
             gallery_rx,
+            gallery_q: std::sync::Arc::new(GalleryQueue::default()),
+            gallery_threads: false,
             load_tx,
             load_rx,
             load_gen: 0,
@@ -913,11 +990,17 @@ impl App {
                 .collect()
         };
         let path = self.tabs[i].path.clone();
+        let remote = crate::remote::is_remote(&path);
+        self.tabs[i].remote = remote;
         if reset {
             self.thumbs.clear();
             self.thumb_img.clear();
+            self.thumb_wait.clear();
             if i == self.active {
                 self.apply_memory(&path);
+                if std::env::var_os("NIRUFM_TIMING").is_some() {
+                    self.thumbs_since = Some((Instant::now(), false));
+                }
             }
         }
         let keep = Keep {
@@ -926,7 +1009,7 @@ impl App {
             anchor: keep_anchor,
             selected: keep_sel,
         };
-        if crate::remote::is_remote(&path) {
+        if remote {
             // A server can be slow or gone: read on a thread, never wait
             // here. The window says it is reading, then that the server
             // does not answer.
@@ -970,6 +1053,18 @@ impl App {
         };
         let hidden = self.hidden;
         let reset = keep.reset;
+        if reset
+            && i == self.active
+            && self.tabs[i].remote
+            && !self.folders.contains_key(&self.tabs[i].path)
+            && self.mostly_pictures(all.iter().map(|e| e.name.as_str()))
+            && self.view == View::Icons
+        {
+            // A photo folder on a server opens in the thumbnail view, as
+            // a local one does.
+            self.view = View::Thumbs;
+            self.layout_only();
+        }
         let t = &mut self.tabs[i];
         t.all = all;
         t.error = error;
@@ -1016,11 +1111,18 @@ impl App {
             return;
         };
         self.tabs[i].loading = None;
+        let gvfs = self.tabs[i].path.starts_with(crate::remote::gvfs_root());
         let read = read.map_err(|e| {
-            if e.contains("os error 107") || e.contains("os error 5") || e.contains("os error 110")
-            {
+            // Not connected, I/O error, timed out, host down or unreachable,
+            // stale handle, no such device (an automount that failed).
+            let gone = [107, 5, 110, 112, 113, 116, 19, 121]
+                .iter()
+                .any(|n| e.contains(&format!("os error {n})")));
+            if gone && gvfs {
                 "The server does not answer. F5 tries again; the side panel disconnects it."
                     .to_string()
+            } else if gone {
+                "The server does not answer. F5 tries again.".to_string()
             } else {
                 e
             }
@@ -1387,6 +1489,15 @@ impl App {
             ),
             _ => {
                 let (cw, ch, _) = self.grid();
+                if let Some(s) = self.sections() {
+                    let (col, top) = s.pos(i);
+                    return Rect::new(
+                        c.x + self.m.pad + col as i32 * cw,
+                        c.y + self.m.pad + top - self.tab().scroll,
+                        cw,
+                        ch,
+                    );
+                }
                 let cols = self.cols.max(1);
                 let (col, row) = (i as i32 % cols, i as i32 / cols);
                 Rect::new(
@@ -1399,10 +1510,65 @@ impl App {
         }
     }
 
+    /// The height of a year or month heading in the grid views.
+    fn head_h(&self) -> i32 {
+        self.m.font.height + 2 * self.m.pad
+    }
+
+    /// The year and month headings of the folder shown, when the grid view
+    /// has them ([`crate::sections`]). Worked out again only when the items
+    /// or the grid change.
+    fn sections(&self) -> Option<std::rc::Rc<crate::sections::Sections>> {
+        if !matches!(self.view, View::Icons | View::Thumbs) {
+            return None;
+        }
+        let t = self.tab();
+        let (_, cell_h, _) = self.grid();
+        let cols = self.cols.max(1) as usize;
+        let sig: SectSig = (
+            t.all.as_ptr() as usize,
+            t.all.len(),
+            t.shown.as_ptr() as usize,
+            t.shown.len(),
+            t.shown.last().copied().unwrap_or(0),
+            cols,
+            cell_h,
+            self.head_h(),
+            self.sort as u8 * 2 + self.reverse as u8,
+        );
+        if let Some((have, v)) = t.sect.borrow().as_ref() {
+            if *have == sig {
+                return v.clone();
+            }
+        }
+        let v = if t.shown.len() > 50_000 {
+            None
+        } else {
+            crate::sections::group(t.shown.iter().map(|k| {
+                let e = &t.all[*k];
+                crate::sections::key_for(e.is_dir, &e.path)
+            }))
+            .map(|runs| {
+                std::rc::Rc::new(crate::sections::Sections::layout(
+                    runs,
+                    t.shown.len(),
+                    cols,
+                    cell_h,
+                    self.head_h(),
+                ))
+            })
+        };
+        *t.sect.borrow_mut() = Some((sig, v.clone()));
+        v
+    }
+
     fn content_height(&self) -> i32 {
         let n = self.tab().shown.len() as i32;
         match self.view {
             View::List => (n + 1) * self.m.row_h,
+            _ if self.sections().is_some() => {
+                self.sections().map_or(0, |s| s.total) + 2 * self.m.pad
+            }
             _ => {
                 let (_, ch, _) = self.grid();
                 let rows = (n + self.cols.max(1) - 1) / self.cols.max(1);
@@ -1520,7 +1686,10 @@ impl App {
                 self.start_search(q);
             }
             if let Some(g) = &self.gallery {
-                if g.slideshow.is_some_and(|t| t.elapsed() >= SLIDE) {
+                // The slideshow waits for the next photo to be read, so
+                // each one is shown its full time.
+                let next = &g.items[(g.pos + 1) % g.items.len()].path;
+                if g.slideshow.is_some_and(|t| t.elapsed() >= SLIDE) && !g.pending.contains(next) {
                     self.gallery_step(1, true);
                 }
             }
@@ -1636,6 +1805,9 @@ impl App {
                     if let Some((m, _)) = &self.message {
                         eprintln!("message {m}");
                     }
+                    if let Some(s) = self.sections() {
+                        eprintln!("sections {}", s.labels.join(" | "));
+                    }
                     if let Some(f) = &self.connect {
                         for sv in &f.servers {
                             eprintln!("server {} {} {}", sv.name, sv.uri, sv.note);
@@ -1666,7 +1838,14 @@ impl App {
                 let left = t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
                 timeout = if timeout < 0 { left } else { timeout.min(left) };
             }
-            if let Some(t) = self.gallery.as_ref().and_then(|g| g.slideshow) {
+            // Past its time the slideshow waits for the next photo, whose
+            // arrival wakes the loop.
+            if let Some(t) = self
+                .gallery
+                .as_ref()
+                .and_then(|g| g.slideshow)
+                .filter(|t| t.elapsed() < SLIDE)
+            {
                 let left = SLIDE.saturating_sub(t.elapsed()).as_millis() as i32 + 1;
                 timeout = if timeout < 0 { left } else { timeout.min(left) };
             }
@@ -2374,6 +2553,12 @@ impl App {
             K::Move if n > 0 => match sym {
                 0xff51 => self.set_cursor(cur.saturating_sub(1), shift, false),
                 0xff53 => self.set_cursor((cur + 1).min(n - 1), shift, false),
+                0xff52 | 0xff54 if self.sections().is_some() => {
+                    let to = self
+                        .sections()
+                        .map_or(cur, |s| s.vertical(cur, sym == 0xff52));
+                    self.set_cursor(to, shift, false)
+                }
                 0xff52 => self.set_cursor(cur.saturating_sub(cols), shift, false),
                 _ => self.set_cursor((cur + cols).min(n - 1), shift, false),
             },
@@ -2505,6 +2690,7 @@ impl App {
             self.tab_mut().scroll = 0;
             self.thumbs.clear();
             self.thumb_img.clear();
+            self.thumb_wait.clear();
             self.dirty = true;
             self.layout_only();
             self.reveal();
@@ -2666,6 +2852,42 @@ impl App {
     }
 
     fn draw(&mut self) {
+        self.thumb_seen.clear();
+        let drawn = self.thumb_img.len();
+        self.draw_frame();
+        self.focus_thumbs();
+        if let Some((since, asked)) = self.thumbs_since {
+            let asked = asked || self.thumb_img.len() > drawn || !self.thumb_seen.is_empty();
+            if asked && self.thumb_seen.is_empty() && self.tab().loading.is_none() {
+                eprintln!(
+                    "nirufm: thumbnails on screen after {:.1} ms",
+                    since.elapsed().as_secs_f64() * 1000.0
+                );
+                self.thumbs_since = None;
+            } else {
+                self.thumbs_since = Some((since, asked));
+            }
+        }
+    }
+
+    /// Queued thumbnails for pictures no longer drawn are dropped, so what
+    /// is on screen comes first; they are asked for again when seen.
+    fn focus_thumbs(&mut self) {
+        if let Some(g) = &self.gallery {
+            let lo = g.pos.saturating_sub(12);
+            let hi = (g.pos + 13).min(g.items.len());
+            for e in &g.items[lo..hi] {
+                self.thumb_seen.insert(e.path.clone());
+            }
+        }
+        for p in self.thumbs.focus(&self.thumb_seen) {
+            if self.thumb_wait.remove(&p) && self.thumb_img.get(&p).is_some_and(|v| v.is_none()) {
+                self.thumb_img.remove(&p);
+            }
+        }
+    }
+
+    fn draw_frame(&mut self) {
         self.hits.clear();
         self.fields_prev = std::mem::take(&mut self.fields);
         self.layout_only();
@@ -3265,7 +3487,37 @@ impl App {
         let first_row = ((scroll - pad).max(0) / cell_h) as usize;
         let last_row = ((scroll + c.h) / cell_h + 1) as usize;
         let (cursor, hover) = (self.tab().cursor, self.hover);
-        for i in first_row * cols..((last_row + 1) * cols).min(n) {
+        let sect = if compact { None } else { self.sections() };
+        let range: Vec<usize> = match &sect {
+            Some(s) => {
+                // The headings in view, then the items in view.
+                let hh = s.head_h;
+                for (k, label) in s.labels.iter().enumerate() {
+                    let y = c.y + pad + s.tops[k] - scroll;
+                    if y + hh <= c.y || y >= c.y + c.h {
+                        continue;
+                    }
+                    let ty = y + (hh - font.height) / 2;
+                    let tw = self
+                        .text
+                        .draw(&mut self.cv, c.x + 2 * pad, ty, label, font, p.accent);
+                    let ly = y + hh / 2;
+                    let lx = c.x + 3 * pad + tw;
+                    if lx < c.x + c.w - 2 * pad {
+                        self.cv
+                            .fill(Rect::new(lx, ly, c.x + c.w - 2 * pad - lx, 1), p.border);
+                    }
+                }
+                (0..n)
+                    .filter(|i| {
+                        let y = c.y + pad + s.pos(*i).1 - scroll;
+                        y + cell_h > c.y && y < c.y + c.h
+                    })
+                    .collect()
+            }
+            None => (first_row * cols..((last_row + 1) * cols).min(n)).collect(),
+        };
+        for i in range {
             let r = self.item_rect(i);
             let Some(e) = self.tab().entry(i).cloned() else {
                 continue;
@@ -3795,6 +4047,11 @@ impl App {
     fn worker_messages(&mut self) {
         while let Ok(d) = self.thumbs.rx.try_recv() {
             if let Some(g) = self.gallery.as_mut() {
+                if g.remote && g.pending.contains(&d.path) {
+                    if let Some(img) = &d.image {
+                        g.raw.insert(d.path.clone(), std::rc::Rc::new(img.clone()));
+                    }
+                }
                 if g.strip.contains_key(&d.path) {
                     let b = (64.0 * self.m.s) as i32;
                     let img = d
@@ -3809,6 +4066,7 @@ impl App {
             let fitted = d
                 .image
                 .map(|img| std::rc::Rc::new(crate::icons::scale_to_fit(&img, b, b)));
+            self.thumb_wait.remove(&d.path);
             self.thumb_img.insert(d.path, fitted);
             self.dirty = true;
         }
@@ -3846,10 +4104,17 @@ impl App {
             }
             self.dirty = true;
         }
-        while let Ok((path, img)) = self.gallery_rx.try_recv() {
+        while let Ok(d) = self.gallery_rx.try_recv() {
             if let Some(g) = self.gallery.as_mut() {
-                g.images.insert(path, img.map(std::rc::Rc::new));
-                self.dirty = true;
+                // A photo the user has moved away from is not kept.
+                if g.pending.remove(&d.path) {
+                    if let Some(f) = d.fit {
+                        g.fits.insert(d.path.clone(), std::rc::Rc::new(f));
+                    }
+                    g.exif.insert(d.path.clone(), d.exif);
+                    g.images.insert(d.path, d.image.map(std::rc::Rc::new));
+                    self.dirty = true;
+                }
             }
         }
         while let Ok(pv) = self.preview_rx.try_recv() {
@@ -5808,6 +6073,9 @@ impl App {
             return None;
         }
         if let Some(hit) = self.thumb_img.get(&e.path) {
+            if hit.is_none() && self.thumb_wait.contains(&e.path) {
+                self.thumb_seen.insert(e.path.clone());
+            }
             return hit.clone();
         }
         self.thumb_img.insert(e.path.clone(), None);
@@ -5815,6 +6083,8 @@ impl App {
         if e.size > 512 * 1024 * 1024 {
             return None;
         }
+        self.thumb_seen.insert(e.path.clone());
+        self.thumb_wait.insert(e.path.clone());
         self.thumbs.request(crate::thumbs::Request {
             path: e.path.clone(),
             mime: e.mime.clone(),
@@ -5834,6 +6104,7 @@ impl App {
         self.m = metrics(&self.text, self.font_px, self.m.s, z);
         self.thumbs.clear();
         self.thumb_img.clear();
+        self.thumb_wait.clear();
         self.layout_only();
         self.reveal();
         self.dirty = true;
@@ -6965,22 +7236,21 @@ impl App {
         let (view, zoom, sort, reverse) = match self.folders.get(path) {
             Some(v) => *v,
             None => {
-                let mut media = 0usize;
-                let mut total = 0usize;
-                if let Ok(rd) = std::fs::read_dir(path) {
-                    for e in rd.flatten().take(400) {
-                        let n = e.file_name().to_string_lossy().into_owned();
-                        if n.starts_with('.') {
-                            continue;
-                        }
-                        total += 1;
-                        let m = self.mime.for_name(&n);
-                        if m.starts_with("image/") || m.starts_with("video/") {
-                            media += 1;
-                        }
-                    }
-                }
-                let photos = total >= 4 && media * 2 >= total;
+                // A folder on a server is not looked into here (that could
+                // wait on it): its view is chosen when its items are in.
+                let names: Vec<String> = if crate::remote::is_remote(path) {
+                    Vec::new()
+                } else {
+                    std::fs::read_dir(path)
+                        .map(|rd| {
+                            rd.flatten()
+                                .take(400)
+                                .map(|e| e.file_name().to_string_lossy().into_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let photos = self.mostly_pictures(names.iter().map(String::as_str));
                 (
                     if photos { View::Thumbs } else { View::Icons },
                     ZOOM_DEFAULT,
@@ -6998,6 +7268,20 @@ impl App {
         }
         self.sort = sort;
         self.reverse = reverse;
+    }
+
+    /// At least four items, half of them or more photos and films.
+    fn mostly_pictures<'a>(&self, names: impl Iterator<Item = &'a str>) -> bool {
+        let mut media = 0usize;
+        let mut total = 0usize;
+        for n in names.filter(|n| !n.starts_with('.')).take(400) {
+            total += 1;
+            let m = self.mime.for_name(n);
+            if m.starts_with("image/") || m.starts_with("video/") {
+                media += 1;
+            }
+        }
+        total >= 4 && media * 2 >= total
     }
 
     fn remember_folder(&mut self) {
@@ -7211,10 +7495,16 @@ impl App {
             .and_then(|w| items.iter().position(|e| e.path == w))
             .unwrap_or(0);
         let strip = items.iter().map(|e| (e.path.clone(), None)).collect();
+        let remote = t.remote;
+        self.start_gallery_threads();
         self.gallery = Some(Gallery {
             items,
             pos,
             images: std::collections::HashMap::new(),
+            pending: std::collections::HashSet::new(),
+            fits: std::collections::HashMap::new(),
+            raw: std::collections::HashMap::new(),
+            remote,
             fitted: None,
             strip,
             exif: std::collections::HashMap::new(),
@@ -7250,35 +7540,114 @@ impl App {
         self.dirty = true;
     }
 
-    /// Load the current photo and its neighbours; forget the far ones.
+    /// The gallery's two reading threads, started once.
+    fn start_gallery_threads(&mut self) {
+        if self.gallery_threads {
+            return;
+        }
+        self.gallery_threads = true;
+        for _ in 0..2 {
+            let (q, tx, wake) = (self.gallery_q.clone(), self.gallery_tx.clone(), self.wake);
+            let types = self.thumb_types.clone();
+            std::thread::spawn(move || loop {
+                let job = {
+                    let Ok(mut jobs) = q.jobs.lock() else { return };
+                    while jobs.is_empty() {
+                        jobs = match q.ready.wait(jobs) {
+                            Ok(j) => j,
+                            Err(_) => return,
+                        };
+                    }
+                    jobs.remove(0)
+                };
+                let path = job.entry.path.clone();
+                if !q.busy.lock().is_ok_and(|mut b| b.insert(path.clone())) {
+                    continue;
+                }
+                let exif = if job.entry.mime == "image/jpeg" {
+                    crate::exif::read(&path)
+                } else {
+                    None
+                };
+                let image = make_preview(&job.entry, &types, job.max).image;
+                let fit = image.as_ref().map(|img| {
+                    let (w, h) = fit_size(img.w, img.h, job.area.0, job.area.1);
+                    crate::icons::scale_to_fit(img, w, h)
+                });
+                if let Ok(mut b) = q.busy.lock() {
+                    b.remove(&path);
+                }
+                let _ = tx.send(GalleryDone {
+                    path,
+                    image,
+                    fit,
+                    exif,
+                });
+                crate::ops::poke(wake);
+            });
+        }
+    }
+
+    /// Where the gallery draws the photo.
+    fn gallery_area(&self) -> Rect {
+        let (w, h) = (self.cv.tile.w, self.cv.tile.h);
+        let full = self.gallery.as_ref().is_some_and(|g| g.full);
+        let strip_h = if full { 0 } else { (84.0 * self.m.s) as i32 };
+        let top_h = if full {
+            0
+        } else {
+            self.m.font.height + 2 * self.m.pad
+        };
+        Rect::new(0, top_h, w, h - top_h - strip_h)
+    }
+
+    /// Read the current photo and its neighbours (decoded and fitted off
+    /// the window's thread, so stepping to one is instant); forget the far
+    /// ones. At most three are kept.
     fn gallery_load(&mut self) {
         let max = (self.cv.tile.w.max(self.cv.tile.h) as u32).clamp(800, 2560);
-        let types = self.thumb_types.clone();
+        let area = self.gallery_area();
         let Some(g) = self.gallery.as_mut() else {
             return;
         };
         let n = g.items.len();
-        let near: Vec<usize> = [0isize, 1, -1, 2]
-            .iter()
-            .map(|d| ((g.pos as isize + d).rem_euclid(n as isize)) as usize)
-            .collect();
-        let keep: Vec<PathBuf> = near.iter().map(|i| g.items[*i].path.clone()).collect();
+        let mut near: Vec<usize> = Vec::new();
+        for d in [0isize, 1, -1] {
+            let i = ((g.pos as isize + d).rem_euclid(n as isize)) as usize;
+            if !near.contains(&i) {
+                near.push(i);
+            }
+        }
+        let keep: std::collections::HashSet<PathBuf> =
+            near.iter().map(|i| g.items[*i].path.clone()).collect();
         g.images.retain(|p, _| keep.contains(p));
+        g.fits.retain(|p, _| keep.contains(p));
+        g.raw.retain(|p, _| keep.contains(p));
+        g.pending.retain(|p| keep.contains(p));
+        if g.fitted.as_ref().is_some_and(|f| !keep.contains(&f.0)) {
+            g.fitted = None;
+        }
+        let mut jobs = Vec::new();
+        let mut placeholders = Vec::new();
         for i in near {
-            let e = g.items[i].clone();
+            let e = &g.items[i];
             if g.images.contains_key(&e.path) {
                 continue;
             }
-            g.images.insert(e.path.clone(), None);
-            let tx = self.gallery_tx.clone();
-            let wake = self.wake;
-            let types = types.clone();
-            std::thread::spawn(move || {
-                let pv = make_preview(&e, &types, max);
-                let _ = tx.send((e.path.clone(), pv.image));
-                crate::ops::poke(wake);
+            g.pending.insert(e.path.clone());
+            if g.remote && !g.raw.contains_key(&e.path) {
+                placeholders.push(e.clone());
+            }
+            jobs.push(GalleryJob {
+                entry: e.clone(),
+                max,
+                area: (area.w, area.h),
             });
         }
+        if let Ok(mut q) = self.gallery_q.jobs.lock() {
+            *q = jobs;
+        }
+        self.gallery_q.ready.notify_all();
         // Thumbnails for the film strip around the current photo.
         let lo = g.pos.saturating_sub(12);
         let hi = (g.pos + 13).min(n);
@@ -7294,9 +7663,17 @@ impl App {
                 });
             }
         }
-        let cur = g.items[g.pos].path.clone();
-        if !g.exif.contains_key(&cur) {
-            g.exif.insert(cur.clone(), crate::exif::read(&cur));
+        // A big thumbnail stands in while a photo on a server is read (a
+        // server's shared thumbnails make it quick).
+        for e in placeholders {
+            if crate::thumbs::wanted(&e.mime, &self.thumb_types) {
+                self.thumbs.request(crate::thumbs::Request {
+                    path: e.path.clone(),
+                    mime: e.mime.clone(),
+                    mtime: e.mtime,
+                    size: 512,
+                });
+            }
         }
     }
 
@@ -7503,9 +7880,20 @@ impl App {
             let dy = area.y + (area.h - dh) / 2 + pan.1;
             self.cv.set_clip(area);
             if zoom <= 1.0 {
-                let key_ok = g.fitted.as_ref().is_some_and(|(pp, r, fw, fh, _)| {
+                let mut key_ok = g.fitted.as_ref().is_some_and(|(pp, r, fw, fh, _)| {
                     pp == &cur.path && *r == rot && *fw == dw && *fh == dh
                 });
+                if !key_ok && rot == 0 {
+                    // Fitted by the reading thread for this window size.
+                    if let Some(f) = g
+                        .fits
+                        .get(&cur.path)
+                        .filter(|f| (f.w - dw).abs() <= 1 && (f.h - dh).abs() <= 1)
+                    {
+                        g.fitted = Some((cur.path.clone(), 0, dw, dh, f.clone()));
+                        key_ok = true;
+                    }
+                }
                 if !key_ok {
                     let turned = crate::icons::rotate(&full_img, rot);
                     let small_img = crate::icons::scale_to_fit(&turned, dw, dh);
@@ -7536,8 +7924,33 @@ impl App {
                     );
                 }
             }
+        } else if let Some(t) = g
+            .pending
+            .contains(&cur.path)
+            .then(|| {
+                g.raw
+                    .get(&cur.path)
+                    .cloned()
+                    .or_else(|| g.strip.get(&cur.path).cloned().flatten())
+            })
+            .flatten()
+        {
+            // Still being read: its thumbnail, scaled up, stands in.
+            let s = (area.w as f32 / t.w.max(1) as f32).min(area.h as f32 / t.h.max(1) as f32);
+            let (dw, dh) = ((t.w as f32 * s) as i32, (t.h as f32 * s) as i32);
+            self.cv.set_clip(area);
+            self.cv.image_scaled(
+                &t,
+                Rect::new(
+                    area.x + (area.w - dw) / 2,
+                    area.y + (area.h - dh) / 2,
+                    dw,
+                    dh,
+                ),
+            );
+            self.cv.unclip();
         } else {
-            let label = if g.images.get(&cur.path).is_some_and(|v| v.is_none()) {
+            let label = if g.pending.contains(&cur.path) {
                 "LOADING"
             } else {
                 "NO PREVIEW"
@@ -7572,14 +7985,23 @@ impl App {
             );
             let gx = pad * 3 + crate::logo::word_width("GALLERY", lp);
             let mut title = format!("{}   {}/{}", cur.label, pos + 1, n);
+            // When and where it was taken (EXIF), when the photo says.
+            if let Some(x) = &exif {
+                if let Some(d) = &x.date {
+                    title.push_str(&format!("   {d}"));
+                }
+                if let Some(pl) = x.place() {
+                    title.push_str(&format!("   {pl}"));
+                }
+            }
             if zoom > 1.0 {
                 title.push_str(&format!("   {:.0}%", zoom * 100.0));
             }
             if slideshow {
                 title.push_str("   ▶ slideshow");
             }
-            let title = self.text.ellipsize(&title, font, w / 2);
-            self.text.draw(
+            let title = self.text.ellipsize(&title, font, w * 3 / 5 - gx);
+            let used = self.text.draw(
                 &mut self.cv,
                 gx + pad,
                 (top_h - font.height) / 2,
@@ -7588,7 +8010,9 @@ impl App {
                 p.foreground,
             );
             let keys = "←→ browse · Space slideshow · F full · +/- zoom · R turn · I info · W wallpaper · Del trash · Esc back";
-            let keys = self.text.ellipsize(keys, small, w / 2 - 3 * pad);
+            let keys = self
+                .text
+                .ellipsize(keys, small, (w - gx - used - 6 * pad).max(0));
             let kw = self.text.width(&keys, small);
             self.text.draw(
                 &mut self.cv,
@@ -7658,6 +8082,9 @@ impl App {
                 let l = x.line();
                 if !l.is_empty() {
                     lines.push(l);
+                }
+                if let Some(pl) = x.place() {
+                    lines.push(pl);
                 }
                 if let (Some(a), Some(b)) = (x.width, x.height) {
                     lines.push(format!("{a} × {b} px"));
@@ -7802,6 +8229,7 @@ impl App {
             self.view = View::List;
             self.thumbs.clear();
             self.thumb_img.clear();
+            self.thumb_wait.clear();
             self.layout_only();
         }
         std::thread::spawn(move || {
@@ -9620,6 +10048,8 @@ impl App {
                     .map(|(a, z)| (a..=z).collect())
                     .unwrap_or_default()
             }
+            // With headings the rows are not even: every item is a candidate.
+            _ if self.sections().is_some() => (0..n).collect(),
             _ => {
                 let (cw, ch, _) = self.grid();
                 let cols = self.cols.max(1) as usize;

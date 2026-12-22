@@ -3,6 +3,13 @@
 //! thumbnailers the system declares in `/usr/share/thumbnailers` (gdk-pixbuf
 //! for pictures, ffmpegthumbnailer for video, evince/poppler for PDF...).
 //! Work happens on two background threads; the window only draws results.
+//!
+//! A folder may also carry a shared repository of thumbnails (the
+//! freedesktop "shared thumbnail repository"): `.sh_thumbnails/{normal,
+//! large,x-large}/MD5(file name).png` beside the files, as a server makes
+//! for its photo folders. Those are read as they are, never written and
+//! never copied into the personal cache; a file that has one is never
+//! thumbnailed here.
 use crate::canvas::Image;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,7 +20,23 @@ pub struct Request {
     pub path: PathBuf,
     pub mime: String,
     pub mtime: i64,
+    /// The size the picture is drawn at, in pixels.
     pub size: u32,
+}
+
+/// The thumbnail sizes of the spec: name and longest edge.
+pub const FLAVOURS: [(&str, u32); 3] = [("normal", 128), ("large", 256), ("x-large", 512)];
+
+/// The flavour for a picture drawn `size` pixels big: the smallest that is
+/// not scaled up.
+pub fn flavour_for(size: u32) -> usize {
+    if size > 256 {
+        2
+    } else if size > 128 {
+        1
+    } else {
+        0
+    }
 }
 
 pub struct Done {
@@ -23,6 +46,8 @@ pub struct Done {
 
 pub struct Thumbs {
     queue: Arc<Mutex<Vec<Request>>>,
+    /// Folders known to have (true) or lack a `.sh_thumbnails` folder.
+    shared: Arc<Mutex<HashMap<PathBuf, bool>>>,
     signal: Sender<()>,
     pub rx: Receiver<Done>,
 }
@@ -71,9 +96,10 @@ pub fn cache_dir() -> PathBuf {
         .join("thumbnails")
 }
 
-/// Whether a thumbnail can be made for this type at all.
+/// Whether a thumbnail can be made (or found in a folder's shared
+/// thumbnails) for this type at all.
 pub fn wanted(mime: &str, have: &HashMap<String, ()>) -> bool {
-    mime == "image/png" || have.contains_key(mime)
+    mime.starts_with("image/") || have.contains_key(mime)
 }
 
 impl Thumbs {
@@ -81,15 +107,17 @@ impl Thumbs {
         let thumbnailers = Arc::new(load_thumbnailers());
         let types: HashMap<String, ()> = thumbnailers.keys().map(|k| (k.clone(), ())).collect();
         let queue: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+        let shared: Arc<Mutex<HashMap<PathBuf, bool>>> = Arc::new(Mutex::new(HashMap::new()));
         let (signal, sig_rx) = std::sync::mpsc::channel::<()>();
         let sig_rx = Arc::new(Mutex::new(sig_rx));
         let (tx, rx) = std::sync::mpsc::channel();
         for _ in 0..2 {
-            let (queue, sig_rx, tx, t) = (
+            let (queue, sig_rx, tx, t, sh) = (
                 queue.clone(),
                 sig_rx.clone(),
                 tx.clone(),
                 thumbnailers.clone(),
+                shared.clone(),
             );
             std::thread::spawn(move || loop {
                 // Newest requests first: what is on screen now matters most.
@@ -100,7 +128,7 @@ impl Thumbs {
                     }
                     continue;
                 };
-                let image = make(&job, &t);
+                let image = make(&job, &t, &sh);
                 let _ = tx.send(Done {
                     path: job.path,
                     image,
@@ -108,7 +136,15 @@ impl Thumbs {
                 crate::ops::poke(wake);
             });
         }
-        (Self { queue, signal, rx }, types)
+        (
+            Self {
+                queue,
+                shared,
+                signal,
+                rx,
+            },
+            types,
+        )
     }
 
     pub fn request(&self, r: Request) {
@@ -123,27 +159,105 @@ impl Thumbs {
         if let Ok(mut q) = self.queue.lock() {
             q.clear();
         }
+        if let Ok(mut s) = self.shared.lock() {
+            s.clear();
+        }
+    }
+
+    /// Keep only the queued work for pictures still on screen (`shown`);
+    /// the rest is dropped and its paths returned, to be asked for again
+    /// when they are scrolled back into view.
+    pub fn focus(&self, shown: &std::collections::HashSet<PathBuf>) -> Vec<PathBuf> {
+        let Ok(mut q) = self.queue.lock() else {
+            return Vec::new();
+        };
+        if q.iter().all(|r| shown.contains(&r.path)) {
+            return Vec::new();
+        }
+        let (keep, drop): (Vec<Request>, Vec<Request>) =
+            q.drain(..).partition(|r| shown.contains(&r.path));
+        *q = keep;
+        drop.into_iter().map(|r| r.path).collect()
     }
 }
 
-fn make(r: &Request, t: &HashMap<String, Thumbnailer>) -> Option<Image> {
+/// Where a file's shared thumbnail of a flavour would be:
+/// `DIR/.sh_thumbnails/FLAVOUR/MD5(name).png`, the MD5 over the raw bytes
+/// of the file name.
+pub fn shared_path(file: &Path, flavour: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = file.file_name()?;
+    Some(
+        file.parent()?
+            .join(".sh_thumbnails")
+            .join(flavour)
+            .join(format!("{}.png", md5_hex(name.as_bytes()))),
+    )
+}
+
+/// A valid shared thumbnail of the file: the flavour wanted, else a larger
+/// one, else a smaller one. A thumbnail with Thumb::MTime must match the
+/// file's time; one without it is taken as it is.
+pub fn read_shared(file: &Path, mtime: i64, want: usize) -> Option<Image> {
+    let order = (want..FLAVOURS.len()).chain((0..want).rev());
+    for f in order {
+        let p = shared_path(file, FLAVOURS[f].0)?;
+        let Ok(data) = std::fs::read(&p) else {
+            continue;
+        };
+        if let Some(v) = png_text(&data, "Thumb::MTime") {
+            if v.trim().parse::<i64>().ok() != Some(mtime) {
+                continue;
+            }
+        }
+        if let Some(img) = crate::icons::decode_png(&data) {
+            return Some(img);
+        }
+    }
+    None
+}
+
+fn make(
+    r: &Request,
+    t: &HashMap<String, Thumbnailer>,
+    shared: &Mutex<HashMap<PathBuf, bool>>,
+) -> Option<Image> {
     let uri = nirukit::clip::file_uri(&r.path);
-    let (flavour, px) = if r.size > 128 {
-        ("large", 256)
-    } else {
-        ("normal", 128)
-    };
+    let want = flavour_for(r.size);
+    let (flavour, px) = FLAVOURS[want];
     let name = format!("{}.png", md5_hex(uri.as_bytes()));
     let cached = cache_dir().join(flavour).join(&name);
+    // The personal cache first (the spec says it wins when valid)...
     if let Some(img) = read_fresh(&cached, r.mtime) {
         return Some(img);
+    }
+    // ...then the folder's shared thumbnails, looked for once per folder.
+    if let Some(dir) = r.path.parent() {
+        let known = shared.lock().ok().and_then(|m| m.get(dir).copied());
+        let has = known.unwrap_or_else(|| {
+            let has = dir.join(".sh_thumbnails").is_dir();
+            if let Ok(mut m) = shared.lock() {
+                m.insert(dir.to_path_buf(), has);
+            }
+            has
+        });
+        if has {
+            if let Some(img) = read_shared(&r.path, r.mtime, want) {
+                return Some(img);
+            }
+        }
+    }
+    let th = t.get(&r.mime);
+    if th.is_none() && r.mime != "image/png" {
+        // Nothing here can make one.
+        return None;
     }
     if cache_dir().join("fail/nirufm").join(&name).exists() {
         return None;
     }
     let _ = std::fs::create_dir_all(cached.parent()?);
     let tmp = cached.with_extension(format!("nirufm-{}.png", std::process::id()));
-    let ok = if let Some(th) = t.get(&r.mime) {
+    let ok = if let Some(th) = th {
         run_thumbnailer(&th.exec, &r.path, &uri, &tmp, px)
     } else if r.mime == "image/png" {
         own_png(&r.path, &tmp, px as i32, &uri, r.mtime)
@@ -379,6 +493,69 @@ mod tests {
             ),
             "57edf4a22be3c955ac49da2e2107b67a"
         );
+    }
+
+    #[test]
+    fn flavours_follow_the_drawn_size() {
+        assert_eq!(FLAVOURS[flavour_for(64)].0, "normal");
+        assert_eq!(FLAVOURS[flavour_for(128)].0, "normal");
+        assert_eq!(FLAVOURS[flavour_for(129)].0, "large");
+        assert_eq!(FLAVOURS[flavour_for(256)].0, "large");
+        assert_eq!(FLAVOURS[flavour_for(300)].0, "x-large");
+    }
+
+    #[test]
+    fn shared_thumbnails_are_named_by_the_md5_of_the_file_name() {
+        let p = shared_path(Path::new("/m/photos/2024/2024-03/IMG_0001.jpg"), "large").unwrap();
+        assert_eq!(
+            p,
+            PathBuf::from(format!(
+                "/m/photos/2024/2024-03/.sh_thumbnails/large/{}.png",
+                md5_hex(b"IMG_0001.jpg")
+            ))
+        );
+        // Raw bytes of the name, not a URI (no escaping of the space).
+        assert!(shared_path(Path::new("/x/a b.jpg"), "normal")
+            .unwrap()
+            .ends_with(format!("{}.png", md5_hex(b"a b.jpg"))));
+    }
+
+    #[test]
+    fn shared_thumbnails_are_checked_against_the_file_time() {
+        let d = std::env::temp_dir().join(format!("nirufm-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let file = d.join("IMG_0001.jpg");
+        let img = |w: i32| Image {
+            w,
+            h: 2,
+            data: vec![255; (w * 2 * 4) as usize],
+        };
+        let put = |flavour: &str, w: i32, mtime: Option<i64>| {
+            let p = shared_path(&file, flavour).unwrap();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            write_png(&p, &img(w)).unwrap();
+            if let Some(m) = mtime {
+                stamp(&p, "IMG_0001.jpg", m);
+            }
+        };
+        // None at all.
+        assert!(read_shared(&file, 100, 1).is_none());
+        // A large one with the right time.
+        put("large", 4, Some(100));
+        assert_eq!(read_shared(&file, 100, 1).map(|i| i.w), Some(4));
+        // The file changed since: not valid.
+        assert!(read_shared(&file, 101, 1).is_none());
+        // Without Thumb::MTime it is taken as it is.
+        put("large", 5, None);
+        assert_eq!(read_shared(&file, 101, 1).map(|i| i.w), Some(5));
+        // x-large wanted but missing: the large one stands in; normal
+        // wanted and missing: a larger one is used.
+        assert_eq!(read_shared(&file, 101, 2).map(|i| i.w), Some(5));
+        assert_eq!(read_shared(&file, 101, 0).map(|i| i.w), Some(5));
+        // The flavour asked for wins when it is there.
+        put("normal", 3, Some(101));
+        assert_eq!(read_shared(&file, 101, 0).map(|i| i.w), Some(3));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
