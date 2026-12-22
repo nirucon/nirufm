@@ -87,10 +87,19 @@ fn main() {
         }
     }
     let mut path = start.unwrap_or_else(theme::home);
-    if path.is_file() {
+    // A folder on a server (or an automount whose server is gone) is not
+    // looked at here: that could hold the window back for good. The window
+    // comes first and reads it off its thread.
+    // (A file there is found out by the reader, which opens its folder.)
+    let remote = remote::is_remote(&path);
+    if !remote && path.is_file() {
         path = path.parent().map(PathBuf::from).unwrap_or(path);
     }
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let path = if remote {
+        path
+    } else {
+        std::fs::canonicalize(&path).unwrap_or(path)
+    };
     match app::App::new(path, started).and_then(|mut a| a.run()) {
         Ok(()) => {}
         Err(e) => {

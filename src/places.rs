@@ -271,7 +271,8 @@ pub fn recent_files(limit: usize) -> Vec<PathBuf> {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     parse_recent(&text)
         .into_iter()
-        .filter(|p| p.exists())
+        // Items on a server are kept unasked (it could be gone).
+        .filter(|p| crate::remote::is_remote(p) || p.exists())
         .take(limit)
         .collect()
 }

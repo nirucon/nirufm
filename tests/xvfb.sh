@@ -661,4 +661,64 @@ for name in IMG_0000.jpg IMG_0005.jpg; do
 done
 [ -z "$(find "$XDG_CACHE_HOME/thumbnails" -type f 2>/dev/null)" ] || fail "personal thumbnails made: $(find "$XDG_CACHE_HOME/thumbnails" -type f)"
 echo "shared thumbnails ok"
+
+# A server that hangs (sshfs whose sftp-server is stopped; no root needed):
+# the window comes first and stays usable, the folder is read off its
+# thread, and F5 reads it once the server is back. Skipped without sshfs.
+SFTP=$(ls /usr/lib/openssh/sftp-server /usr/lib/sftp-server /usr/libexec/sftp-server 2>/dev/null | head -1)
+if command -v sshfs >/dev/null && [ -n "$SFTP" ] && [ -e /dev/fuse ]; then
+  H=$SB/hang; mkdir -p "$H/src/photos/2024" "$H/mnt"
+  echo x > "$H/src/photos/2024/a.txt"
+  printf '#!/bin/sh\nexec %s\n' "$SFTP" > "$H/ssh"; chmod +x "$H/ssh"
+  if sshfs -o ssh_command="$H/ssh" "x:$H/src" "$H/mnt" 2>/dev/null; then
+    SPID=$(pgrep -n -f "^$SFTP")
+    kill -STOP "$SPID"
+    unhang() { kill -CONT "$SPID" 2>/dev/null; fusermount -u "$H/mnt" 2>/dev/null || fusermount3 -u "$H/mnt" 2>/dev/null || true; }
+    trap 'unhang; cleanup' EXIT INT TERM
+    M=$H/mnt/photos
+    mkdir -p "$XDG_CONFIG_HOME/nirux" "$XDG_DATA_HOME" "$HOME/.local/state/nirufm"
+    printf '[media]\nserver = "testserver"\nmount = "%s"\n' "$H/mnt" > "$XDG_CONFIG_HOME/nirux/media.toml"
+    printf '%s\tthumbnails\t3\tname\t0\n' "$M" > "$HOME/.local/state/nirufm/folders.tsv"
+    printf '<?xml version="1.0"?>\n<xbel version="1.0">\n<bookmark href="file://%s/2024/a.txt" modified="2026-12-22T10:00:00Z"/>\n</xbel>\n' "$M" > "$XDG_DATA_HOME/recently-used.xbel"
+    kill ${G:-} 2>/dev/null || true
+    NIRUFM_TIMING=1 NIRUFM_PLACES=1 "$BIN" "$M" 2>"$SB/h.err" &
+    HP=$!
+    PIDS="$PIDS $HP"
+    sleep 1.5
+    grep -q 'first frame after' "$SB/h.err" || { unhang; fail "no window while the server hangs"; }
+    hstate() { grep '^state ' "$SB/h.err" | tail -1; }
+    hstate | grep -q "^state 0 selected 0 dir $M\$" || { unhang; fail "start folder on a hanging server: $(hstate)"; }
+    WH=$(xdotool search --pid "$HP" | head -1)
+    xdotool windowmove "$WH" 0 0; xdotool windowraise "$WH"; xdotool windowfocus --sync "$WH"; sleep 0.3
+    # Still usable: a local folder, Back into the hanging one, Ctrl+L to it,
+    # the side panel's photo place and Recent.
+    k ctrl+l ctrl+a; xdotool type --delay 20 "$SB/b"; k Return
+    hstate | grep -q "dir $SB/b\$" || { unhang; fail "window stuck on a hanging server: $(hstate)"; }
+    k alt+Left
+    hstate | grep -q "dir $M\$" || { unhang; fail "back into a hanging folder: $(hstate)"; }
+    k ctrl+l ctrl+a; xdotool type --delay 20 "$SB/b"; k Return
+    k ctrl+l ctrl+a; xdotool type --delay 20 "$M/2024"; k Return
+    hstate | grep -q "dir $M/2024\$" || { unhang; fail "Ctrl+L to a hanging folder: $(hstate)"; }
+    set -- $(grep '^place Photos on testserver ' "$SB/h.err" | tail -1 | awk '{print $(NF-1), $NF}')
+    [ -n "${2:-}" ] || { unhang; fail "no photo place: $(grep '^place' "$SB/h.err" | tail -3)"; }
+    xdotool mousemove "$1" "$2" click 1; sleep 0.6
+    hstate | grep -q "dir $M\$" || { unhang; fail "photo place on a hanging server: $(hstate)"; }
+    set -- $(grep '^place Recent ' "$SB/h.err" | tail -1 | awk '{print $(NF-1), $NF}')
+    xdotool mousemove "$1" "$2" click 1; sleep 0.6
+    grep -q '^item a.txt ' "$SB/h.err" || { unhang; fail "Recent with a file on a hanging server"; }
+    xdotool mousemove "$(grep '^place Photos on testserver ' "$SB/h.err" | tail -1 | awk '{print $(NF-1)}')" "$(grep '^place Photos on testserver ' "$SB/h.err" | tail -1 | awk '{print $NF}')" click 1
+    sleep 5.5
+    # The server comes back: F5 reads the folder.
+    kill -CONT "$SPID"; sleep 0.5
+    k F5
+    sleep 1
+    hstate | grep -q "^state 0 selected 1 dir $M\$" || { unhang; fail "F5 after the server came back: $(hstate)"; }
+    kill $HP 2>/dev/null; unhang
+    echo "hanging server ok"
+  else
+    echo "hanging server skipped (sshfs could not mount)"
+  fi
+else
+  echo "hanging server skipped (no sshfs)"
+fi
 echo "PASS"

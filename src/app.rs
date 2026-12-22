@@ -1111,6 +1111,14 @@ impl App {
             return;
         };
         self.tabs[i].loading = None;
+        if read.as_ref().is_err_and(|e| e.contains("(os error 20)")) {
+            // A file on a server was given: open its folder instead.
+            if let Some(parent) = self.tabs[i].path.parent().map(Path::to_path_buf) {
+                self.tabs[i].path = parent;
+                self.load_tab(i, true);
+                return;
+            }
+        }
         let gvfs = self.tabs[i].path.starts_with(crate::remote::gvfs_root());
         let read = read.map_err(|e| {
             // Not connected, I/O error, timed out, host down or unreachable,
@@ -2716,7 +2724,11 @@ impl App {
             EditKey::Commit => {
                 let target = PathBuf::from(expand(&ed.text));
                 self.path_edit = None;
-                if target.is_dir() {
+                if crate::remote::is_remote(&target) {
+                    // Read off the window's thread; a server that is gone
+                    // shows "No answer" there.
+                    self.go(target);
+                } else if target.is_dir() {
                     self.go(target);
                 } else if target.exists() {
                     spawn("xdg-open", &[target.as_os_str()], None);
@@ -9774,7 +9786,15 @@ impl App {
         let files = places::recent_files(200);
         let entries: Vec<Entry> = files
             .iter()
-            .filter_map(|p| dir::read_one(p, &self.mime).ok())
+            .filter_map(|p| {
+                if crate::remote::is_remote(p) {
+                    // Not asked about (the server may be gone): listed by
+                    // name, a name without an extension as a folder.
+                    Some(remote_entry(p, &self.mime))
+                } else {
+                    dir::read_one(p, &self.mime).ok()
+                }
+            })
             .collect();
         let home = theme::home();
         let t = self.tab_mut();
@@ -9880,8 +9900,39 @@ fn expand(s: &str) -> String {
 /// Latin-1 and Unicode keysyms to characters.
 /// Tab in the path bar: `typed` with the folder name it starts completed
 /// as far as the folders there agree ("/" added when only one fits).
+/// An item on a server, from its name only.
+fn remote_entry(p: &Path, mime: &crate::mime::Mime) -> Entry {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string());
+    let is_dir = !name.contains('.');
+    Entry {
+        label: name
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect(),
+        mime: if is_dir {
+            "inode/directory".into()
+        } else {
+            mime.for_name(&name).to_string()
+        },
+        name,
+        path: p.to_path_buf(),
+        is_dir,
+        is_link: false,
+        size: 0,
+        mtime: 0,
+        mode: if is_dir { 0o40755 } else { 0o100644 },
+    }
+}
+
 fn complete_folder(typed: &str, hidden: bool) -> Option<String> {
     let expanded = expand(typed);
+    if crate::remote::is_remote(Path::new(&expanded)) {
+        // Listing could wait on the server.
+        return None;
+    }
     let (dir, prefix) = match expanded.rfind('/') {
         Some(i) => (expanded[..=i].to_string(), expanded[i + 1..].to_string()),
         None => ("./".into(), expanded.clone()),

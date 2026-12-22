@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.14.1 (2026-12-22)
+
+- **The window comes first, whatever folder it is given.** Started on a
+  folder whose server does not answer (an NFS automount, sshfs, gvfs),
+  NIRUFM 0.14.0 showed no window at all: it looked at the folder before
+  opening. Now a folder on a network file system is not touched before
+  the first frame; it is read off the window's thread ("Reading", then "No
+  answer"), F5 reads it again when the server is back, and a file given
+  there opens its folder once the server answers.
+- The same for typing such a path in the path bar (Ctrl+L), Tab completion
+  there (left alone on a server), and Recent: items on a server are listed
+  by name without asking the server.
+- The end-to-end test hangs a server on purpose (sshfs with its
+  sftp-server stopped, no root needed) and checks the start folder, Back,
+  Ctrl+L, the "Photos on" place, Recent and F5 after the server is back.
+
 ## 0.14.0 (2026-12-22)
 
 Photos on the home server.
