@@ -1,0 +1,58 @@
+#!/bin/bash
+# nifel-media: the NFS media share /srv/export (photos, music, mp3) for the
+# NIRUX computers (NIRUFM, NPLAY), kept in step with the newest backup.
+#
+# /srv/export/<module> is a persistent hard-link mirror of
+# /srv/backup/yggdrasil/latest/<module>: files are hard links (no extra
+# space), but the directories are its own and live on across nights. So an
+# NFS client never sees a snapshot switch: no stale handles at 04:15, files
+# change one by one (each atomically) when a new backup lands, and the
+# freedesktop shared thumbnails (.sh_thumbnails in each photo folder) live
+# here, outside the backup snapshots, where rsync never deletes them.
+#
+#   nifel-media          mirror latest into /srv/export, then thumbnails
+#   nifel-media mirror   only the mirror
+#   nifel-media thumbs   only the thumbnails
+# Runs after every successful nifel-pull (nifel-pull.service OnSuccess=).
+set -uo pipefail
+LATEST=/srv/backup/yggdrasil/latest
+EXPORT=/srv/export
+MODULES=(photos music mp3)
+THUMBS=/usr/local/bin/nirufm-shthumbs
+LOG=/var/log/nifel-media.log
+exec 9>/run/nifel-media.lock; flock -n 9 || { echo "already running"; exit 0; }
+log() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
+notify() { # message to the owner's Discord; the URL never reaches argv
+	[ -s /etc/nifelheim/discord-webhook ] || return 0
+	local body; body=$(mktemp); chmod 600 "$body"
+	printf '%s' "$1" | python3 -c 'import json,sys;print(json.dumps({"content":sys.stdin.read()}))' > "$body"
+	{ printf 'url = "%s"\n' "$(cat /etc/nifelheim/discord-webhook)"; printf 'header = "Content-Type: application/json"\ndata-binary = "@%s"\nsilent\nmax-time = 20\n' "$body"; } | curl -K - -o /dev/null || true
+	rm -f "$body"
+}
+what=${1:-all}
+fail=()
+if [ "$what" = all ] || [ "$what" = mirror ]; then
+	for m in "${MODULES[@]}"; do
+		src=$(readlink -f "$LATEST/$m") || src=
+		if [ -z "$src" ] || [ ! -d "$src" ]; then fail+=("$m: no backup"); continue; fi
+		mkdir -p "$EXPORT/$m"
+		# Unchanged files stay as they are, new and changed ones become hard
+		# links into the backup, removed ones go. .sh_thumbnails is ours.
+		if ! rsync -rlptD --delete --exclude=.sh_thumbnails/ --link-dest="$src/" \
+			--info=stats1 "$src/" "$EXPORT/$m/" >>"$LOG" 2>&1; then
+			fail+=("$m: rsync $?")
+		fi
+	done
+	log "mirror done"
+fi
+if { [ "$what" = all ] || [ "$what" = thumbs ]; } && [ -d "$EXPORT/photos" ]; then
+	log "thumbnails"
+	"$THUMBS" --jobs "${NIFEL_THUMB_JOBS:-2}" "$EXPORT/photos" >>"$LOG" 2>&1 || fail+=("thumbnails: $?")
+	tail -n 1 "$LOG" | sed 's/^/  /'
+fi
+if [ ${#fail[@]} -gt 0 ]; then
+	log "FAILED: ${fail[*]}"
+	notify "nifelheim media share: ${fail[*]}. See $LOG on nifelheim."
+	exit 1
+fi
+log "done"

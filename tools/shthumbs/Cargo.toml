@@ -1,0 +1,22 @@
+[package]
+name = "nirufm-shthumbs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Fills freedesktop shared thumbnail repositories (.sh_thumbnails) for a photo tree, for NIRUFM over NFS"
+publish = false
+
+[dependencies]
+jpeg-decoder = { version = "0.3", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "tiff", "webp"] }
+png = "0.17"
+md-5 = "0.10"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# Not part of the NIRUFM workspace: built on its own for the media server.
+[workspace]

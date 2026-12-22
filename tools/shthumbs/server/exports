@@ -1,0 +1,5 @@
+# /etc/exports: NFS shares (NFSv4 only, see /etc/nfs.conf.d/nifelheim.conf)
+# /srv/export = photos, music, mp3 for the NIRUX computers, read-only, every
+# client user mapped to niru (1000). Clients mount nifelheim:/ (fsid=0 root).
+# Kept in step with the newest backup by nifel-media (after nifel-pull).
+/srv/export 192.168.50.0/24(ro,fsid=0,subtree_check,all_squash,anonuid=1000,anongid=1000,sec=sys) 100.64.0.0/10(ro,fsid=0,subtree_check,all_squash,anonuid=1000,anongid=1000,sec=sys)
