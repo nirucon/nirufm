@@ -1,0 +1,15 @@
+[Unit]
+Description=nifelheim: NFS media share /srv/export in step with the newest backup, photo thumbnails
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nifel-media
+# A home server in a living space: slow and silent beats fast. Two threads,
+# at most two cores, lowest CPU and disk priority (the fan stays at idle).
+Environment=NIFEL_THUMB_JOBS=2
+CPUQuota=200%
+AllowedCPUs=0-3
+Nice=19
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
