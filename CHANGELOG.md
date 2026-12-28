@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.14.2 (2026-12-28)
+## 0.14.3 (2026-12-28)
+
+(0.14.2 was tagged but never published: its release check failed in
+cleanup after the tests had passed.)
 
 - **Big zip archives unpack whole.** Unpack here stopped after a while on
   zip archives over 4 GB (Zip64), with "invalid zip file with overlapped
@@ -16,6 +19,8 @@
   folder's disk has is refused before anything is written, with both sizes.
 - Each unpacking has its own hidden work folder, so one left behind by a
   crash never stops the next.
+- The end-to-end test's result stands once it prints PASS: a signal or a
+  slow unmount met while cleaning up no longer fails it.
 
 ## 0.14.1 (2026-12-22)
 

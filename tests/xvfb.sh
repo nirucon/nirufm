@@ -9,8 +9,11 @@ SB=$(mktemp -d)
 PIDS=""
 cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null || true; done; if [ -n "${KEEP:-}" ]; then echo "sandbox $SB"; else rm -rf "$SB" 2>/dev/null || true; fi; }
 # The test's own result is the exit status, whatever the cleanup meets.
-trap 'rc=$?; cleanup; exit $rc' EXIT
-trap 'exit 1' INT TERM
+# Once PASS is printed the result stands: a signal or a slow unmount met
+# while cleaning up never turns it into a failure.
+PASSED=""
+trap 'rc=$?; trap "" INT TERM; [ -n "$PASSED" ] && rc=0; cleanup; exit $rc' EXIT
+trap '[ -n "$PASSED" ] && exit 0; exit 1' INT TERM
 export HOME=$SB/home XDG_DATA_HOME=$SB/data XDG_CONFIG_HOME=$SB/config XDG_CACHE_HOME=$SB/cache
 mkdir -p "$HOME" "$SB/a/photos" "$SB/b" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 echo one > "$SB/a/notes.txt"; echo two > "$SB/a/second.txt"
@@ -676,7 +679,7 @@ if command -v sshfs >/dev/null && [ -n "$SFTP" ] && [ -e /dev/fuse ]; then
     SPID=$(pgrep -n -f "^$SFTP")
     kill -STOP "$SPID"
     unhang() { kill -CONT "$SPID" 2>/dev/null; fusermount -uz "$H/mnt" 2>/dev/null || fusermount3 -uz "$H/mnt" 2>/dev/null || true; }
-    trap 'rc=$?; unhang; cleanup; exit $rc' EXIT
+    trap 'rc=$?; trap "" INT TERM; [ -n "$PASSED" ] && rc=0; unhang; cleanup; exit $rc' EXIT
     M=$H/mnt/photos
     mkdir -p "$XDG_CONFIG_HOME/nirux" "$XDG_DATA_HOME" "$HOME/.local/state/nirufm"
     printf '[media]\nserver = "testserver"\nmount = "%s"\n' "$H/mnt" > "$XDG_CONFIG_HOME/nirux/media.toml"
@@ -723,4 +726,5 @@ if command -v sshfs >/dev/null && [ -n "$SFTP" ] && [ -e /dev/fuse ]; then
 else
   echo "hanging server skipped (no sshfs)"
 fi
+PASSED=1
 echo "PASS"
