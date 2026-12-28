@@ -1,6 +1,8 @@
 //! Packing, unpacking and looking inside archives through the tools the
 //! system has: bsdtar (libarchive: zip, 7z, tar.*, rar, iso and more), then
-//! GNU tar, unzip, 7-Zip (7z, 7zz or 7za) and zip. Unpacking goes to a hidden temporary folder first;
+//! GNU tar, unzip, 7-Zip (7z, 7zz or 7za) and zip. Zip archives are unpacked by
+//! 7-Zip first (unzip 6.0 fails on big Zip64 archives), and when a tool fails
+//! the next one tries. Unpacking goes to a hidden temporary folder first;
 //! a single top-level item is then moved out, so "photos.zip" with a
 //! "photos" folder inside does not end up as photos/photos.
 use std::path::{Path, PathBuf};
@@ -58,15 +60,43 @@ fn run(mut c: Command) -> Result<(), String> {
     }
 }
 
+/// A unique hidden working name in `dst` (two unpacks, or one left by a
+/// crash, never share a folder).
+fn work_dir(dst: &Path, what: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dst.join(format!(".nirufm-{what}-{}-{n}", std::process::id()))
+}
+
 /// Unpack `archive` into `dst`. Returns the created file or folder.
-pub fn extract(archive: &Path, dst: &Path) -> Result<PathBuf, String> {
+/// `tick(done, total)` is called while it works (bytes written so far and
+/// the unpacked size, when the archive tells it); returning false cancels,
+/// and nothing is left behind.
+pub fn extract(
+    archive: &Path,
+    dst: &Path,
+    tick: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<PathBuf, String> {
     let name = archive
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dst.join(format!(".nirufm-unpack-{}", std::process::id()));
+    // The unpacked size, to show progress and to check the space first.
+    let total: u64 = list(archive)
+        .map(|v| v.iter().map(|i| i.size).sum())
+        .unwrap_or(0);
+    if let Some((free, _)) = crate::dir::space(dst) {
+        if total > free {
+            return Err(format!(
+                "not enough space here: it needs {}, {} is free",
+                crate::dir::human_size(total),
+                crate::dir::human_size(free)
+            ));
+        }
+    }
+    let tmp = work_dir(dst, "unpack");
     std::fs::create_dir(&tmp).map_err(|e| e.to_string())?;
-    let result = unpack_raw(archive, &tmp);
+    let result = unpack_raw(archive, &tmp, total, tick);
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
@@ -90,8 +120,132 @@ pub fn extract(archive: &Path, dst: &Path) -> Result<PathBuf, String> {
     Ok(made)
 }
 
-/// Unpack `archive` into the (empty) folder `tmp`, as it is laid out.
-fn unpack_raw(archive: &Path, tmp: &Path) -> Result<(), String> {
+/// Run `c` (stdout to `out`, or nowhere), telling `tick` how much is in
+/// `watch` as it grows; a false from `tick` stops the tool.
+fn run_watched(
+    mut c: Command,
+    out: Option<std::fs::File>,
+    watch: &Path,
+    total: u64,
+    tick: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<(), String> {
+    use std::io::Read;
+    c.stdin(Stdio::null()).stderr(Stdio::piped());
+    match out {
+        Some(f) => c.stdout(f),
+        None => c.stdout(Stdio::null()),
+    };
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    // Read stderr on its own thread: a tool that warns about every file
+    // must never block on a full pipe.
+    let mut err = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = err.as_mut() {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    let mut last = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if last.elapsed() >= std::time::Duration::from_millis(250) {
+            last = std::time::Instant::now();
+            let done = crate::ops::tree_size(watch).min(total);
+            if !tick(done, total) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("cancelled".into());
+            }
+        }
+    };
+    let msg = reader.join().unwrap_or_default();
+    if status.success() {
+        tick(total, total);
+        Ok(())
+    } else {
+        Err(msg
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .unwrap_or("failed")
+            .trim()
+            .to_string())
+    }
+}
+
+/// The tools that can unpack `lower`, best first: each command unpacks into
+/// `tmp`. For zip, 7-Zip leads: Info-ZIP's unzip 6.0 stops halfway through
+/// big Zip64 archives (over 4 GB) with "overlapped components (possible zip
+/// bomb)".
+fn unpackers(archive: &Path, lower: &str, tmp: &Path) -> Vec<(&'static str, Command)> {
+    let mut v: Vec<(&'static str, Command)> = Vec::new();
+    let seven_cmd = |sz: &'static str| {
+        let mut c = Command::new(sz);
+        c.arg("x")
+            .arg("-y")
+            .arg("-bd")
+            .arg(format!("-o{}", tmp.display()))
+            .arg("--")
+            .arg(archive);
+        (sz, c)
+    };
+    let bsdtar = || {
+        let mut c = Command::new("bsdtar");
+        c.arg("-xf").arg(archive).arg("-C").arg(tmp);
+        ("bsdtar", c)
+    };
+    let tar = || {
+        let mut c = Command::new("tar");
+        c.arg("-xf").arg(archive).arg("-C").arg(tmp);
+        ("tar", c)
+    };
+    let zip = lower.ends_with(".zip") || lower.ends_with(".jar");
+    if zip {
+        if let Some(sz) = seven() {
+            v.push(seven_cmd(sz));
+        }
+        if have("bsdtar") {
+            v.push(bsdtar());
+        }
+        if have("unzip") {
+            let mut c = Command::new("unzip");
+            c.arg("-q").arg(archive).arg("-d").arg(tmp);
+            v.push(("unzip", c));
+        }
+    } else if is_tar(lower) {
+        if have("bsdtar") {
+            v.push(bsdtar());
+        }
+        if have("tar") {
+            v.push(tar());
+        }
+    } else {
+        if have("bsdtar") {
+            v.push(bsdtar());
+        }
+        if let Some(sz) = seven() {
+            v.push(seven_cmd(sz));
+        }
+        if have("tar") {
+            v.push(tar());
+        }
+    }
+    v
+}
+
+/// Unpack `archive` into the (empty) folder `tmp`, as it is laid out. When a
+/// tool fails, the next one that can read the format tries from a clean
+/// folder.
+fn unpack_raw(
+    archive: &Path,
+    tmp: &Path,
+    total: u64,
+    tick: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<(), String> {
     let name = archive
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -109,48 +263,37 @@ fn unpack_raw(archive: &Path, tmp: &Path) -> Result<(), String> {
             ("xz", "-dc")
         };
         let stem = &name[..name.rfind('.').unwrap_or(name.len())];
-        std::fs::File::create(tmp.join(stem))
-            .map_err(|e| e.to_string())
-            .and_then(|f| {
-                let st = Command::new(tool)
-                    .arg(flag)
-                    .arg(archive)
-                    .stdout(f)
-                    .stderr(Stdio::null())
-                    .status()
-                    .map_err(|e| e.to_string())?;
-                if st.success() {
-                    Ok(())
-                } else {
-                    Err(format!("{tool} failed"))
-                }
-            })
-    } else if have("bsdtar") {
-        let mut c = Command::new("bsdtar");
-        c.arg("-xf").arg(archive).arg("-C").arg(tmp);
-        run(c)
-    } else if lower.ends_with(".zip") && have("unzip") {
-        let mut c = Command::new("unzip");
-        c.arg("-q").arg(archive).arg("-d").arg(tmp);
-        run(c)
-    } else if is_tar(&lower) && have("tar") {
-        let mut c = Command::new("tar");
-        c.arg("-xf").arg(archive).arg("-C").arg(tmp);
-        run(c)
-    } else if let Some(sz) = seven().filter(|_| !is_tar(&lower)) {
-        let mut c = Command::new(sz);
-        c.arg("x")
-            .arg("-y")
-            .arg(format!("-o{}", tmp.display()))
-            .arg(archive);
-        run(c)
-    } else if have("tar") {
-        let mut c = Command::new("tar");
-        c.arg("-xf").arg(archive).arg("-C").arg(tmp);
-        run(c)
-    } else {
-        Err("no tool to unpack this archive (install 7zip or libarchive-tools)".into())
+        let f = std::fs::File::create(tmp.join(stem)).map_err(|e| e.to_string())?;
+        let mut c = Command::new(tool);
+        c.arg(flag).arg(archive);
+        return run_watched(c, Some(f), tmp, total, tick).map_err(|e| {
+            if e == "cancelled" {
+                e
+            } else {
+                format!("{tool}: {e}")
+            }
+        });
     }
+    let tools = unpackers(archive, &lower, tmp);
+    if tools.is_empty() {
+        return Err("no tool to unpack this archive (install 7zip or libarchive-tools)".into());
+    }
+    let mut first_err = None;
+    for (i, (tool, c)) in tools.into_iter().enumerate() {
+        if i > 0 {
+            // A clean folder for the next tool.
+            let _ = std::fs::remove_dir_all(tmp);
+            std::fs::create_dir(tmp).map_err(|e| e.to_string())?;
+        }
+        match run_watched(c, None, tmp, total, tick) {
+            Ok(()) => return Ok(()),
+            Err(e) if e == "cancelled" => return Err(e),
+            Err(e) => {
+                first_err.get_or_insert(format!("{tool}: {e}"));
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| "failed".into()))
 }
 
 /// The formats NIRUFM can pack into here: (extension, label). zip and the
@@ -469,7 +612,7 @@ pub fn open_view(archive: &Path) -> Result<PathBuf, String> {
     let part = root.join(format!("{id}.part"));
     let _ = remove_tree(&part);
     std::fs::create_dir_all(&part).map_err(|e| e.to_string())?;
-    match unpack_raw(archive, &part) {
+    match unpack_raw(archive, &part, total, &mut |_, _| true) {
         Ok(()) => {
             std::fs::write(
                 root.join(format!("{id}.src")),
@@ -577,7 +720,7 @@ mod tests {
         let out = d.join("photos.tar.gz");
         compress(&[d.join("photos")], &out).unwrap();
         assert!(out.is_file());
-        let made = extract(&out, &d).unwrap();
+        let made = extract(&out, &d, &mut |_, _| true).unwrap();
         // One top-level folder: it is not nested, and the name is free.
         assert_eq!(made, d.join("photos (2)"));
         assert_eq!(
@@ -585,6 +728,128 @@ mod tests {
             "a"
         );
         assert!(is_archive("X.TAR.GZ") && !is_archive("notes.txt"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn zip_goes_to_seven_zip_first_and_has_fallbacks() {
+        let d = Path::new("/nowhere");
+        let names: Vec<_> = unpackers(Path::new("/x/a.zip"), "a.zip", d)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        if let Some(sz) = seven() {
+            assert_eq!(names.first(), Some(&sz), "7-Zip leads for zip: {names:?}");
+        }
+        if have("unzip") {
+            assert_eq!(
+                names.last(),
+                Some(&"unzip"),
+                "unzip is the last resort: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_watched_tool_is_stopped_when_cancelled() {
+        let d = std::env::temp_dir().join(format!("nirufm-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut c = Command::new("sleep");
+        c.arg("30");
+        let t = std::time::Instant::now();
+        let mut calls = 0;
+        let r = run_watched(c, None, &d, 100, &mut |_, _| {
+            calls += 1;
+            false
+        });
+        assert_eq!(r, Err("cancelled".to_string()));
+        assert_eq!(calls, 1);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_failing_tool_reports_its_last_error_line() {
+        let d = std::env::temp_dir().join(format!("nirufm-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut c = Command::new("sh");
+        c.arg("-c")
+            .arg("for i in $(seq 20000); do echo warning $i >&2; done; echo boom >&2; exit 3");
+        let r = run_watched(c, None, &d, 0, &mut |_, _| true);
+        assert_eq!(r, Err("boom".to_string()));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn unpacking_reports_progress_and_ends_at_the_full_size() {
+        if !have("zip") || !(seven().is_some() || have("unzip") || have("bsdtar")) {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("nirufm-prog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        std::fs::write(d.join("in/a.bin"), vec![7u8; 300_000]).unwrap();
+        std::fs::write(d.join("in/b.bin"), vec![9u8; 200_000]).unwrap();
+        let out = d.join("in.zip");
+        compress(&[d.join("in/a.bin"), d.join("in/b.bin")], &out).unwrap();
+        let mut last = (0, 0);
+        let made = extract(&out, &d, &mut |a, b| {
+            last = (a, b);
+            true
+        })
+        .unwrap();
+        assert_eq!(last, (500_000, 500_000));
+        assert_eq!(
+            std::fs::metadata(made.join("a.bin")).unwrap().len(),
+            300_000
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A stored zip over 4 GB (Zip64) unpacks whole. Slow and needs about
+    /// 10 GB free: `cargo test -- --ignored zip64`.
+    #[test]
+    #[ignore]
+    fn a_zip64_archive_over_4_gb_unpacks_whole() {
+        if !have("zip") {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("nirufm-zip64-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        let mb = vec![0x5au8; 1 << 20];
+        for n in 0..5 {
+            use std::io::Write;
+            let mut f = std::fs::File::create(d.join(format!("in/{n}.wav"))).unwrap();
+            for _ in 0..1000 {
+                f.write_all(&mb).unwrap();
+            }
+        }
+        let st = Command::new("zip")
+            .current_dir(d.join("in"))
+            .args([
+                "-0",
+                "-q",
+                "../big.zip",
+                "0.wav",
+                "1.wav",
+                "2.wav",
+                "3.wav",
+                "4.wav",
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::remove_dir_all(d.join("in")).unwrap();
+        let made = extract(&d.join("big.zip"), &d, &mut |_, _| true).unwrap();
+        for n in 0..5 {
+            assert_eq!(
+                std::fs::metadata(made.join(format!("{n}.wav")))
+                    .unwrap()
+                    .len(),
+                1000 << 20
+            );
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 

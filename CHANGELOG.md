@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.14.2 (2026-12-28)
+
+- **Big zip archives unpack whole.** Unpack here stopped after a while on
+  zip archives over 4 GB (Zip64), with "invalid zip file with overlapped
+  components (possible zip bomb)": Info-ZIP's unzip 6.0 misreads them.
+  Zip archives are now unpacked by 7-Zip first, and when a tool fails the
+  next one that reads the format tries again from a clean folder (7-Zip,
+  bsdtar, then unzip). An error names the tool that gave it.
+- **Unpacking shows how far it has come and can be stopped.** The status
+  bar shows the percentage as the files are written (it stayed at 0%), and
+  Esc stops the unpacking at once and leaves nothing behind ("Unpacking
+  cancelled").
+- **The space is checked first.** An archive that needs more room than the
+  folder's disk has is refused before anything is written, with both sizes.
+- Each unpacking has its own hidden work folder, so one left behind by a
+  crash never stops the next.
+
 ## 0.14.1 (2026-12-22)
 
 - **The window comes first, whatever folder it is given.** Started on a

@@ -355,23 +355,31 @@ impl Run<'_> {
                 let n = created.len();
                 (format!("Restored {n} item{}", plural(n)), None, created)
             }
-            Job::Extract { archive, dst } => match crate::archive::extract(&archive, &dst) {
-                Ok(made) => {
-                    let name = made
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    (
-                        format!("Unpacked to {name}"),
-                        Some(Undo::TrashCreated(vec![made.clone()])),
-                        vec![made],
-                    )
+            Job::Extract { archive, dst } => {
+                match crate::archive::extract(&archive, &dst, &mut |d, t| {
+                    self.done = d;
+                    self.total = t;
+                    self.progress(&archive, false);
+                    !self.cancelled()
+                }) {
+                    Ok(made) => {
+                        let name = made
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        (
+                            format!("Unpacked to {name}"),
+                            Some(Undo::TrashCreated(vec![made.clone()])),
+                            vec![made],
+                        )
+                    }
+                    Err(e) if e == "cancelled" => ("Unpacking cancelled".into(), None, Vec::new()),
+                    Err(e) => {
+                        self.fail(&archive, e);
+                        ("Unpacking failed".into(), None, Vec::new())
+                    }
                 }
-                Err(e) => {
-                    self.fail(&archive, e);
-                    ("Unpacking failed".into(), None, Vec::new())
-                }
-            },
+            }
             Job::Browse { archive } => match crate::archive::open_view(&archive) {
                 Ok(dir) => {
                     let name = archive
